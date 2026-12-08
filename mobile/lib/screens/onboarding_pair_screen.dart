@@ -25,7 +25,7 @@ class _OnboardingPairScreenState extends State<OnboardingPairScreen> {
   final _codeCtrl = TextEditingController();
   final _setupCodeCtrl = TextEditingController();
   final _setupPinCtrl = TextEditingController();
-  final _repoCtrl = TextEditingController(text: 'DALI951/lyricstage-sync');
+  final _repoCtrl = TextEditingController(text: '');
   final _tokenCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
 
@@ -437,7 +437,7 @@ class _OnboardingPairScreenState extends State<OnboardingPairScreen> {
                     controller: _repoCtrl,
                     decoration: const InputDecoration(
                       labelText: 'Private GitHub Sync Repo (owner/repo)',
-                      hintText: 'DALI951/lyricstage-sync',
+                      hintText: 'owner/repo',
                       prefixIcon: Icon(Icons.lock_outline),
                     ),
                   ),

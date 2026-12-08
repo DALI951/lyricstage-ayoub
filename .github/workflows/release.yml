@@ -36,6 +36,7 @@ jobs:
             Copy-Item $_.FullName "dist\" -Force
           }
           Compress-Archive -Path "extension\*" -DestinationPath "dist\lyricstage-extension.zip" -Force
+          Copy-Item "packaging\README-AYOUB.txt" "dist\README.txt" -Force
 
       - uses: actions/upload-artifact@v4
         with:
@@ -125,7 +126,7 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
-          name: "LyricStage ${{ github.ref_name }} — Karaoke Studio, Extension & Android APK"
+          name: "LyricStage ${{ github.ref_name }} - Windows Setup, Portable, Android APK & Extension"
           files: release-files/*
           generate_release_notes: true
           fail_on_unmatched_files: true
