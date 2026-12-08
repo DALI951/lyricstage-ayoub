@@ -47,9 +47,9 @@ export default function LoginGate({
   onSignedIn,
 }) {
   const [serverUrl, setServerUrl] = useState(
-    authStatus?.serverUrl || 'https://modali.powerpme.com/lyricstage/api.php'
+    authStatus?.serverUrl || ''
   );
-  const [email, setEmail] = useState(authStatus?.defaultEmail || 'minod9349@gmail.com');
+  const [email, setEmail] = useState(authStatus?.defaultEmail || '');
   const [password, setPassword] = useState('');
   const [directToken, setDirectToken] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -220,7 +220,7 @@ export default function LoginGate({
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="minod9349@gmail.com"
+                  placeholder=""
                   required
                 />
               </label>
@@ -293,7 +293,7 @@ export default function LoginGate({
                     type="url"
                     value={serverUrl}
                     onChange={(e) => setServerUrl(e.target.value)}
-                    placeholder="https://modali.powerpme.com/lyricstage/api.php"
+                    placeholder=""
                   />
                 </label>
                 <label className="login-gate-toggle">

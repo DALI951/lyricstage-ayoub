@@ -13,6 +13,7 @@ import {
   DEFAULT_CLOUD_DB_URL,
   DEFAULT_OWNER_EMAIL,
   DEFAULT_PORT,
+  SOLO_EDITION,
   ROOT_DIR,
   ensureDataDirs,
   importKeyFromExtension,
@@ -132,7 +133,7 @@ const APP_VERSION = (() => {
     return process.env.LYRICSTAGE_VERSION || '0.0.0';
   }
 })();
-const GITHUB_REPO = 'DALI951/lyricstage';
+const GITHUB_REPO = '';
 const DISCOVERY_PORT = 4786;
 const DISCOVERY_MAGIC = 'LYRICSTAGE_DISCOVER_V1';
 let _updateCache = { at: 0, data: null };
@@ -275,6 +276,23 @@ ensureDataDirs();
 const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '16mb' }));
+
+// Ayoub edition: cloud DB, Drive fallback, GitHub sync and the account gate do not exist here.
+if (SOLO_EDITION) {
+  app.use((req, res, next) => {
+    const p = String(req.path || '');
+    if (
+      p.startsWith('/api/auth/') ||
+      p.startsWith('/api/sync/db/') ||
+      p.startsWith('/api/sync/cloud') ||
+      p.startsWith('/api/sync/drive/') ||
+      p.startsWith('/api/sync/github')
+    ) {
+      return res.status(404).json({ ok: false, error: 'Not available in this edition.' });
+    }
+    return next();
+  });
+}
 
 // Restricted CORS for local app, mobile WebViews, and the LyricStage Chrome/Edge browser extension
 app.use((req, res, next) => {
@@ -496,6 +514,20 @@ async function fetchLatestGitHubRelease() {
 }
 
 app.get('/api/update/check', async (req, res) => {
+  if (SOLO_EDITION) {
+    return res.json({
+      ok: true,
+      currentVersion: APP_VERSION,
+      latestTag: `v${APP_VERSION}`,
+      hasUpdate: false,
+      canSelfInstall: false,
+      releaseUrl: '',
+      downloadUrl: '',
+      apkUrl: '',
+      checksumUrl: '',
+      notes: 'This is the offline LyricStage build — updates are delivered manually.',
+    });
+  }
   const force = req.query.force === '1';
   if (!force && _updateCache.data && Date.now() - _updateCache.at < 30 * 60 * 1000) {
     return res.json(_updateCache.data);

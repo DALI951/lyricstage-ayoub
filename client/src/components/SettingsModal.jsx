@@ -49,19 +49,19 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
   const [musicBusy, setMusicBusy] = useState(false);
   const [musicFolderDir, setMusicFolderDir] = useState(settings?.musicFolderDir || '');
   const [autoMirrorMusic, setAutoMirrorMusic] = useState(settings?.autoMirrorMusicFolder !== false);
-  const [cloudDbUrl, setCloudDbUrl] = useState(settings?.cloudDbUrl || 'https://modali.powerpme.com/lyricstage/api.php');
+  const [cloudDbUrl, setCloudDbUrl] = useState(settings?.cloudDbUrl || '');
   const [cloudDbToken, setCloudDbToken] = useState('');
   const [cloudDbBusy, setCloudDbBusy] = useState(false);
   const [driveDir, setDriveDir] = useState(settings?.driveBackupDir || '');
   const [driveUrl, setDriveUrl] = useState(settings?.driveBackupUrl || '');
   const [driveToken, setDriveToken] = useState('');
   const [driveBusy, setDriveBusy] = useState(false);
-  const [cloudRepo, setCloudRepo] = useState(settings?.cloudSyncRepo || 'DALI951/lyricstage-sync');
+  const [cloudRepo, setCloudRepo] = useState(settings?.cloudSyncRepo || '');
   const [cloudToken, setCloudToken] = useState('');
   const [cloudBusy, setCloudBusy] = useState(false);
   const [vaultPass, setVaultPass] = useState('');
   const [vaultBusy, setVaultBusy] = useState(false);
-  const [acctEmail, setAcctEmail] = useState(settings?.accountEmail || 'minod9349@gmail.com');
+  const [acctEmail, setAcctEmail] = useState(settings?.accountEmail || '');
   const [acctPassword, setAcctPassword] = useState('');
   const [acctGoogleClientId, setAcctGoogleClientId] = useState('');
   const [acctGoogleClientSecret, setAcctGoogleClientSecret] = useState('');
@@ -79,16 +79,16 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
       setFontScale(settings.fontScale || 1.0);
       setUseCoverPalette(settings.useCoverPalette !== false);
       setReducedMotion(Boolean(settings.reducedMotion));
-      setCloudRepo(settings.cloudSyncRepo || 'DALI951/lyricstage-sync');
+      setCloudRepo(settings.cloudSyncRepo || '');
       setCloudToken('');
       setMusicFolderDir(settings.musicFolderDir || '');
       setAutoMirrorMusic(settings.autoMirrorMusicFolder !== false);
-      setCloudDbUrl(settings.cloudDbUrl || 'https://modali.powerpme.com/lyricstage/api.php');
+      setCloudDbUrl(settings.cloudDbUrl || '');
       setCloudDbToken('');
       setDriveDir(settings.driveBackupDir || '');
       setDriveUrl(settings.driveBackupUrl || '');
       setDriveToken('');
-      setAcctEmail(settings.accountEmail || 'minod9349@gmail.com');
+      setAcctEmail(settings.accountEmail || '');
       setAcctPassword('');
       setAcctGoogleClientSecret('');
       setStatus(null);
@@ -515,7 +515,7 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
     setAcctBusy(true);
     setStatus(null);
     try {
-      const payload = { ownerEmail: acctEmail.trim() || 'minod9349@gmail.com' };
+      const payload = { ownerEmail: acctEmail.trim() || '' };
       if (acctPassword.trim().length >= 4) payload.password = acctPassword.trim();
       if (acctGoogleClientId.trim()) payload.googleClientId = acctGoogleClientId.trim();
       if (acctGoogleClientSecret.trim()) payload.googleClientSecret = acctGoogleClientSecret.trim();
@@ -560,8 +560,8 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
       <div className="modal-card modal-wide" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
         <div className="modal-head">
           <div>
-            <h2>Settings · LyricStage v2.4</h2>
-            <p className="modal-sub">BYOK Gemini engine, Cloud DB MP3 storage, Google Drive backup, Music folder &amp; updates</p>
+            <h2>Settings · LyricStage</h2>
+            <p className="modal-sub">Offline edition — Gemini key, lyrics, music folder &amp; playback</p>
           </div>
           <button type="button" className="icon-btn" onClick={onClose}>
             <X size={18} />
@@ -569,83 +569,6 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
         </div>
 
         <div className="modal-body">
-          <div className="settings-section">
-            <div className="label-row">
-              <label className="field-label">
-                <Lock size={13} style={{ marginRight: 6, verticalAlign: '-2px' }} />
-                Standalone Account &amp; Google Sign-In (Zero Firebase)
-              </label>
-              <span className="key-badge">
-                {settings?.accountEmail || 'minod9349@gmail.com'}
-                {acctServerInfo?.googleEnabled ? ' · Google OAuth Ready' : ''}
-              </span>
-            </div>
-            <p className="field-hint" style={{ marginTop: 2, marginBottom: 10 }}>
-              Backs up your PHP server token, Google Drive connection, Gemini key, and GitHub sync
-              encrypted on your PHP server so logging in on any new PC downloads everything automatically.
-            </p>
-            <div className="key-input-row" style={{ marginBottom: 8 }}>
-              <input
-                type="email"
-                value={acctEmail}
-                onChange={(e) => setAcctEmail(e.target.value)}
-                placeholder="minod9349@gmail.com"
-              />
-              <input
-                type="password"
-                value={acctPassword}
-                onChange={(e) => setAcctPassword(e.target.value)}
-                placeholder={
-                  acctServerInfo?.passwordEnabled
-                    ? 'New login password (optional)'
-                    : 'Set login password (4+ chars)'
-                }
-                autoComplete="new-password"
-              />
-            </div>
-            <div className="key-input-row" style={{ marginBottom: 8 }}>
-              <input
-                type="text"
-                value={acctGoogleClientId}
-                onChange={(e) => setAcctGoogleClientId(e.target.value)}
-                placeholder="Optional: Google OAuth Desktop Client ID (.apps.googleusercontent.com)"
-              />
-              <input
-                type="password"
-                value={acctGoogleClientSecret}
-                onChange={(e) => setAcctGoogleClientSecret(e.target.value)}
-                placeholder="Optional: Google OAuth Client Secret"
-                autoComplete="off"
-              />
-            </div>
-            <div className="btn-row" style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              <button
-                type="button"
-                className="btn-accent"
-                onClick={handlePublishAccountBundle}
-                disabled={acctBusy || !settings?.hasCloudDbToken}
-              >
-                {acctBusy ? <Loader2 size={14} className="spin" /> : <Upload size={14} />}
-                <span>Save Account Bundle to PHP Server</span>
-              </button>
-              {onOpenLogin && (
-                <button type="button" className="btn-ghost" onClick={onOpenLogin}>
-                  <Cloud size={14} />
-                  <span>Open Sign-In Screen</span>
-                </button>
-              )}
-              {settings?.accountEmail && (
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={handleLogoutAccount}
-                  disabled={acctBusy}
-                >
-                  Sign Out
-                </button>
-              )}
-            </div>
-          </div>
 
           <div className="settings-section">
             <div className="label-row">
@@ -909,381 +832,9 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
             </div>
           </div>
 
-          {/* Primary Cloud Database & MP3 Storage (MySQL + Media API) */}
-          <div className="settings-mini-box">
-            <div className="shortcuts-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Database size={12} />
-                Primary Cloud Database &amp; MP3 Storage (Songs + Lyrics + MP3s)
-              </span>
-              {settings?.cloudDbEnabled && settings?.hasCloudDbToken && (
-                <span className="key-badge">Connected</span>
-              )}
-            </div>
-            <p className="studio-hint" style={{ margin: '0 0 8px' }}>
-              Stores every song, synced lyric track, cover art, playlist, and full <strong>.mp3</strong> file on your private MySQL + PHP server so PC &amp; Android stay synced anywhere (even off Wi-Fi). Automatically shared with your phone on pair / Setup Code!
-            </p>
-            <div className="field-row-2" style={{ marginBottom: 8 }}>
-              <input
-                type="text"
-                value={cloudDbUrl}
-                onChange={(e) => setCloudDbUrl(e.target.value)}
-                placeholder="https://modali.powerpme.com/lyricstage/api.php"
-              />
-              <input
-                type="password"
-                value={cloudDbToken}
-                onChange={(e) => setCloudDbToken(e.target.value)}
-                placeholder={
-                  settings?.hasCloudDbToken
-                    ? `Saved (${settings.cloudDbTokenMasked}) — leave blank to keep`
-                    : 'API Bearer Token (lsdb_...)'
-                }
-                autoComplete="off"
-              />
-            </div>
-            <div className="key-actions-row" style={{ flexWrap: 'wrap', gap: 6 }}>
-              <button
-                type="button"
-                className="btn-accent btn-xs"
-                disabled={cloudDbBusy || !cloudDbUrl.trim()}
-                onClick={() => handleSaveCloudDb(true)}
-              >
-                {cloudDbBusy ? <Loader2 size={12} className="spin" /> : <Database size={12} />}
-                Connect &amp; Sync MP3s
-              </button>
-              {settings?.cloudDbEnabled && (
-                <>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    disabled={cloudDbBusy}
-                    onClick={handleSyncCloudDbNow}
-                  >
-                    <RefreshCw size={12} className={cloudDbBusy ? 'spin' : ''} />
-                    Sync Now
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    disabled={cloudDbBusy}
-                    onClick={() => handleSaveCloudDb(false)}
-                  >
-                    Pause
-                  </button>
-                </>
-              )}
-              {settings?.cloudDbLastStatus && (
-                <span className="studio-hint" style={{ margin: 0, marginLeft: 'auto' }}>
-                  {settings.cloudDbLastStatus}
-                </span>
-              )}
-            </div>
-          </div>
 
-          {/* Backup Plan: Google Drive Folder / Apps Script Web App */}
-          <div className="settings-mini-box">
-            <div className="shortcuts-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <HardDrive size={12} />
-                Backup Plan: Google Drive Folder (Auto-Fallback)
-              </span>
-              {settings?.driveBackupEnabled && (
-                <span className="key-badge">Fallback Ready</span>
-              )}
-            </div>
-            <p className="studio-hint" style={{ margin: '0 0 8px' }}>
-              Mirrors your songs &amp; MP3s to a Google Drive folder and reads from it automatically if the primary DB server is offline. Use a local synced Drive folder on PC and/or deploy <code>cloud/gdrive-backup-apps-script.gs</code> for Android + PC Drive sync.
-            </p>
-            <input
-              type="text"
-              value={driveDir}
-              onChange={(e) => setDriveDir(e.target.value)}
-              placeholder="Local Google Drive folder (e.g. G:\My Drive\LyricStage)"
-              style={{ width: '100%', marginBottom: 8 }}
-            />
-            <div className="field-row-2" style={{ marginBottom: 8 }}>
-              <input
-                type="text"
-                value={driveUrl}
-                onChange={(e) => setDriveUrl(e.target.value)}
-                placeholder="Optional Apps Script Web App URL (https://script.google.com/...)"
-              />
-              <input
-                type="password"
-                value={driveToken}
-                onChange={(e) => setDriveToken(e.target.value)}
-                placeholder={
-                  settings?.hasDriveBackupToken
-                    ? `Saved (${settings.driveBackupTokenMasked})`
-                    : 'Apps Script secret token'
-                }
-                autoComplete="off"
-              />
-            </div>
-            <div className="key-actions-row" style={{ flexWrap: 'wrap', gap: 6 }}>
-              <button
-                type="button"
-                className="btn-accent btn-xs"
-                disabled={driveBusy}
-                onClick={() => handleSaveDriveBackup(true)}
-              >
-                {driveBusy ? <Loader2 size={12} className="spin" /> : <HardDrive size={12} />}
-                Enable &amp; Backup to Drive
-              </button>
-              {settings?.driveBackupEnabled && (
-                <>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    disabled={driveBusy}
-                    onClick={handleSyncDriveNow}
-                  >
-                    <RefreshCw size={12} className={driveBusy ? 'spin' : ''} />
-                    Sync / Read Drive
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    disabled={driveBusy}
-                    onClick={() => handleSaveDriveBackup(false)}
-                  >
-                    Pause
-                  </button>
-                </>
-              )}
-              {settings?.driveBackupLastStatus && (
-                <span className="studio-hint" style={{ margin: 0, marginLeft: 'auto' }}>
-                  {settings.driveBackupLastStatus}
-                </span>
-              )}
-            </div>
-          </div>
 
-          {/* Phone APK Pairing (First-use API key + MP3 + Cloud Config sync over Wi-Fi) */}
-          <div className="settings-mini-box">
-            <div className="shortcuts-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <Smartphone size={12} />
-              Android APK Pairing &amp; Direct Audio Sync ({!lanLoaded ? 'Checking Wi-Fi…' : lanActive ? 'Wi-Fi LAN Active' : 'Localhost only'})
-            </div>
-            <p className="studio-hint" style={{ margin: '0 0 8px' }}>
-              Pair the Android APK on the same Wi-Fi to transfer your Gemini API key, cloud sync settings, library, Suno MP3s &amp; YouTube audio bidirectionally. Active Wi-Fi IP is selected first; in the phone app you can also tap <strong>Find PC on Wi-Fi</strong> (UDP :{discPort}).
-              {lanLoaded && lanActive
-                ? <> If your phone times out on a Public Wi-Fi network, run <code>Allow Windows Firewall (LAN Sync).bat</code> once (allows TCP {activePort} &amp; UDP {discPort}).</>
-                : lanLoaded
-                  ? <> LAN mode is disabled (<code>LYRICSTAGE_LAN=0</code>). Restart without it so your phone can connect.</>
-                  : null}
-            </p>
-            {ifaceList.length > 0 && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
-                {ifaceList.map((iface) => {
-                  const active = (selectedLanUrl || lanState?.lanUrls?.[0]) === iface.url;
-                  return (
-                    <button
-                      key={iface.url}
-                      type="button"
-                      className={active ? 'btn-accent btn-xs' : 'btn-ghost btn-xs'}
-                      onClick={() => setSelectedLanUrl(iface.url)}
-                      title={`Use ${iface.name} (${iface.url}) as primary pairing address`}
-                    >
-                      <Wifi size={11} />
-                      <span>{iface.name}:</span>
-                      <code style={{ fontSize: 11 }}>{iface.address}:{activePort}</code>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-            <div className="key-actions-row" style={{ flexWrap: 'wrap', gap: 8 }}>
-              <button
-                type="button"
-                className="btn-accent btn-xs"
-                disabled={pairBusy}
-                onClick={() => handleStartPairing()}
-              >
-                {pairBusy ? <Loader2 size={12} className="spin" /> : <Wifi size={12} />}
-                {pairing?.code ? 'New Pairing Code' : 'Start Phone Pairing'}
-              </button>
-              {pairing?.code && (
-                <span
-                  style={{
-                    fontFamily: 'var(--font-mono)',
-                    fontSize: 16,
-                    fontWeight: 800,
-                    letterSpacing: '0.2em',
-                    padding: '2px 10px',
-                    borderRadius: 8,
-                    background: 'var(--accent-soft)',
-                    color: 'var(--lit)',
-                  }}
-                >
-                  {pairing.code}
-                </span>
-              )}
-              {pairing?.deepLink && (
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(pairing.deepLink).catch(() => {});
-                    setStatus({ ok: true, message: 'Copied multi-IP pairing link — paste it inside the Android app!' });
-                  }}
-                >
-                  <Copy size={12} /> Copy Pair Link
-                </button>
-              )}
-            </div>
-            <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid rgba(255,255,255,0.08)' }}>
-              <div className="studio-hint" style={{ margin: '0 0 6px' }}>
-                <Lock size={11} style={{ marginRight: 5, verticalAlign: '-1px' }} />
-                <strong>Wi-Fi blocked / different network?</strong> Generate a PIN-encrypted setup code (AES-256-GCM) to pair Private GitHub Cloud &amp; Gemini key in one paste without direct LAN access:
-              </div>
-              <div className="key-actions-row" style={{ flexWrap: 'wrap', gap: 6 }}>
-                <input
-                  type="text"
-                  value={setupPin}
-                  onChange={(e) => setSetupPin(e.target.value)}
-                  placeholder="PIN (optional, auto 6 digits)"
-                  style={{ maxWidth: 190, fontSize: 12, padding: '4px 8px' }}
-                />
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  disabled={setupBusy}
-                  onClick={handleCreateSetupCode}
-                >
-                  {setupBusy ? <Loader2 size={12} className="spin" /> : <Lock size={12} />}
-                  Generate Cloud Setup Code
-                </button>
-                {setupResult?.setupCode && (
-                  <>
-                    <span className="meta-pill meta-pill-good" style={{ fontFamily: 'var(--font-mono)' }}>
-                      PIN: {setupResult.pin}
-                    </span>
-                    <button
-                      type="button"
-                      className="btn-accent btn-xs"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(setupResult.setupCode).catch(() => {});
-                        setStatus({ ok: true, message: `Copied encrypted setup code! Paste in Android with PIN ${setupResult.pin}.` });
-                      }}
-                    >
-                      <Copy size={12} /> Copy Setup Code
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-            {syncInfo?.pairedDevices?.length > 0 && (
-              <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                {syncInfo.pairedDevices.map((d) => (
-                  <span key={d.deviceId} className="meta-pill meta-pill-neutral" style={{ gap: 6 }}>
-                    {d.deviceName}
-                    <button
-                      type="button"
-                      className="clear-x"
-                      onClick={() => handleRevokeDevice(d.deviceId)}
-                      title="Unpair device"
-                    >
-                      <Trash2 size={10} />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
 
-          {/* Always-On Private GitHub Cloud Sync (JSON only — NO MP3s in Git!) */}
-          <div className="settings-mini-box">
-            <div className="shortcuts-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Cloud size={12} />
-                Always-On Cloud Sync (Private GitHub Repo · No PC Needed)
-              </span>
-              {settings?.cloudSyncEnabled && (
-                <span className="key-badge">Instant on every change</span>
-              )}
-            </div>
-            <p className="studio-hint" style={{ margin: '0 0 8px' }}>
-              Syncs songs, treated word-level lyrics, translations, playlists &amp; deletions as tiny JSON inside a <strong>strictly PRIVATE</strong> GitHub repo (public repos are blocked). <strong>MP3 files are never pushed to Git</strong> — Suno tracks auto-download on each device and custom MP3s sync over Wi-Fi.
-            </p>
-            <div className="field-row-2" style={{ marginBottom: 8 }}>
-              <input
-                type="text"
-                value={cloudRepo}
-                onChange={(e) => setCloudRepo(e.target.value)}
-                placeholder="owner/lyricstage-sync (auto-created private)"
-              />
-              <input
-                type="password"
-                value={cloudToken}
-                onChange={(e) => setCloudToken(e.target.value)}
-                placeholder={
-                  settings?.hasCloudToken
-                    ? `Saved (${settings.cloudTokenMasked}) — paste to replace`
-                    : 'GitHub PAT (repo scope)'
-                }
-                autoComplete="off"
-              />
-            </div>
-            <div className="key-actions-row" style={{ flexWrap: 'wrap', gap: 6 }}>
-              <button
-                type="button"
-                className="btn-accent btn-xs"
-                disabled={cloudBusy || !cloudRepo.trim()}
-                onClick={() => handleSaveCloudSync(true)}
-              >
-                {cloudBusy ? <Loader2 size={12} className="spin" /> : <Cloud size={12} />}
-                Enable &amp; Sync
-              </button>
-              {settings?.cloudSyncEnabled && (
-                <>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    disabled={cloudBusy}
-                    onClick={handleSyncCloudNow}
-                  >
-                    <RefreshCw size={12} className={cloudBusy ? 'spin' : ''} />
-                    Sync Now
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    disabled={cloudBusy}
-                    onClick={() => handleSaveCloudSync(false)}
-                  >
-                    Pause
-                  </button>
-                </>
-              )}
-              {settings?.cloudSyncLastStatus && (
-                <span className="studio-hint" style={{ margin: 0, marginLeft: 'auto' }}>
-                  {settings.cloudSyncLastStatus}
-                </span>
-              )}
-            </div>
-            {settings?.cloudSyncEnabled && settings?.hasApiKey && (
-              <div className="key-input-row" style={{ marginTop: 8 }}>
-                <input
-                  type="password"
-                  value={vaultPass}
-                  onChange={(e) => setVaultPass(e.target.value)}
-                  placeholder="Optional passphrase to back up encrypted Gemini key (vault.enc.json)…"
-                  autoComplete="off"
-                />
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  disabled={vaultBusy}
-                  onClick={handleEncryptKeyVault}
-                >
-                  {vaultBusy ? <Loader2 size={12} className="spin" /> : <Lock size={12} />}
-                  Encrypt Key
-                </button>
-              </div>
-            )}
-          </div>
 
           {/* Chrome / Edge / Brave Extension quick instructions */}
           <div className="settings-mini-box">

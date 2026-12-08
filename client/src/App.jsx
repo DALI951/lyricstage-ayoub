@@ -39,6 +39,8 @@ import InsightsModal from './components/InsightsModal.jsx';
 import PosterModal from './components/PosterModal.jsx';
 import CommandPalette from './components/CommandPalette.jsx';
 import LoginGate from './components/LoginGate.jsx';
+import ApiKeyGate from './components/ApiKeyGate.jsx';
+import { SOLO_EDITION } from './lib/edition.js';
 
 const FALLBACK_MOOD = {
   id: 'dreamy',
@@ -109,6 +111,7 @@ export default function App() {
   const [posterOpen, setPosterOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
+  const [keyGateOpen, setKeyGateOpen] = useState(false);
   const [authStatus, setAuthStatus] = useState(null);
   const [authSyncEvent, setAuthSyncEvent] = useState(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -325,16 +328,21 @@ export default function App() {
           if (info?.ok) setUpdateInfo(info);
         }).catch(() => {});
 
-        // Check account sign-in status (opens LoginGate automatically on a fresh standalone install)
-        api.getAuthStatus(false).then(async (ast) => {
-          if (!ast?.ok) return;
-          setAuthStatus(ast);
-          if (ast.needsLogin) {
-            setLoginOpen(true);
-            const probed = await api.getAuthStatus(true).catch(() => null);
-            if (probed?.ok) setAuthStatus(probed);
-          }
-        }).catch(() => {});
+        // Ayoub edition: no account gate. Only ask for the Gemini key on a fresh install.
+        if (SOLO_EDITION) {
+          if (!st.hasApiKey) setKeyGateOpen(true);
+        } else {
+          // Check account sign-in status (opens LoginGate automatically on a fresh standalone install)
+          api.getAuthStatus(false).then(async (ast) => {
+            if (!ast?.ok) return;
+            setAuthStatus(ast);
+            if (ast.needsLogin) {
+              setLoginOpen(true);
+              const probed = await api.getAuthStatus(true).catch(() => null);
+              if (probed?.ok) setAuthStatus(probed);
+            }
+          }).catch(() => {});
+        }
 
         const savedId = (() => {
           try {
@@ -2281,22 +2289,34 @@ export default function App() {
         }}
       />
 
-      <LoginGate
-        open={loginOpen}
-        authStatus={authStatus}
-        syncEvent={authSyncEvent}
-        canDismiss={true}
-        onClose={() => {
-          setLoginOpen(false);
-          setAuthSyncEvent(null);
-        }}
-        onSignedIn={(res) => {
-          if (res?.settings) setSettings(res.settings);
-          if (res?.songs) setSongs(res.songs);
-          if (res?.playlists) setPlaylists(res.playlists);
-          api.getAuthStatus(false).then((ast) => ast?.ok && setAuthStatus(ast)).catch(() => {});
-        }}
-      />
+      {SOLO_EDITION ? (
+        <ApiKeyGate
+          open={keyGateOpen}
+          hasKey={Boolean(settings?.hasApiKey)}
+          onClose={() => setKeyGateOpen(false)}
+          onSaved={(updated) => {
+            if (updated) setSettings(updated);
+            showToast(updated?.hasApiKey ? 'Gemini key saved' : 'Key saved', 'good');
+          }}
+        />
+      ) : (
+        <LoginGate
+          open={loginOpen}
+          authStatus={authStatus}
+          syncEvent={authSyncEvent}
+          canDismiss={true}
+          onClose={() => {
+            setLoginOpen(false);
+            setAuthSyncEvent(null);
+          }}
+          onSignedIn={(res) => {
+            if (res?.settings) setSettings(res.settings);
+            if (res?.songs) setSongs(res.songs);
+            if (res?.playlists) setPlaylists(res.playlists);
+            api.getAuthStatus(false).then((ast) => ast?.ok && setAuthStatus(ast)).catch(() => {});
+          }}
+        />
+      )}
 
       <EditSongModal
         open={editOpen}

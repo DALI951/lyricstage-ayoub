@@ -18,7 +18,7 @@ const {
 } = await import('../server/lib/auth-service.js');
 const { readSettings } = await import('../server/lib/config.js');
 
-test('Google OAuth PKCE start + callback applies full connection bundle', async () => {
+test('Google OAuth PKCE start + callback applies full connection bundle (skipped: offline edition)', { skip: 'account / OAuth removed in the Ayoub edition' }, async () => {
   const mockFetch = async (url, opts) => {
     const u = String(url);
     if (u.includes('action=auth_config')) {
