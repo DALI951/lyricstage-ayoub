@@ -18,7 +18,7 @@ _Updated 2026-12-08_
 
 ## Next
 
-- Watch the first tag run (`v2.4.3`) and confirm the release has 6 assets (+SHA256SUMS).
+- **v2.4.3 is live:** https://github.com/DALI951/lyricstage-ayoub/releases/tag/v2.4.3 (Setup 136.9 MB, Portable 126.3 MB, APK 63.4 MB, extension zip, README, SHA256SUMS).
 - Tell Ayoub to accept the collaborator invite, then download from the repo's Releases page.
 - Subsequent versions: bump version everywhere, tag `vX.Y.Z`, push the tag, done.
 
