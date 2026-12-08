@@ -1,3 +1,41 @@
+# LyricStage — Ayoub edition (offline, single user)
+
+This repo is the **offline edition** of LyricStage. No account, no cloud database, no Google Drive
+backup, no GitHub sync, no phone pairing required. It asks for exactly one thing — a Google Gemini
+API key — and keeps your library on your own machine.
+
+## Download (latest build)
+
+Open **[Releases](../../releases/latest)** and take what you need:
+
+| File | What it is |
+| --- | --- |
+| `LyricStage-Setup-<version>.exe` | Windows installer (Start menu + desktop shortcut) |
+| `LyricStage-Portable-<version>.exe` | Windows portable — no install, no admin rights |
+| `lyricstage-android-<tag>.apk` | Android app (sideload onto the phone) |
+| `lyricstage-extension.zip` | Chrome/Edge extension ("Send to LyricStage" button) |
+| `SHA256SUMS.txt` | Checksums for all of the above |
+| `README.txt` | Step-by-step install notes |
+
+**First run:** paste your Gemini key (free at <https://aistudio.google.com/apikey>) → *Save & Start*.
+Your data lives in `%APPDATA%\LyricStage\data`; back it up by copying that folder or using
+*Settings → Export JSON*.
+
+Get a key: <https://aistudio.google.com/apikey>
+
+### Building it yourself
+
+```bash
+npm ci
+npm test              # 22 pass, 1 skipped (OAuth test is skipped on purpose)
+npm run build         # client
+npm run build:desktop # Windows installer + portable in dist-desktop/
+```
+
+Releases are produced by `.github/workflows/release.yml` when a `v*` tag is pushed.
+
+---
+
 # LyricStage v2.0
 
 A **mood-adaptive karaoke & lyric studio** for **Suno AI** links (public & unlisted / Link Only), **YouTube** videos, local audio (`MP3`, `M4A`, `WAV`, `OGG`, `FLAC`), and pasted lyric sheets — **100% local-first & Bring-Your-Own-Key (BYOK)** using the Google Gemini API.
