@@ -59,11 +59,14 @@ jobs:
           }
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/lyricstage-windows-portable.zip" -Force
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload Windows & Extension assets directly to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
         with:
-          name: lyricstage-windows
-          path: dist/*
-          retention-days: 14
+          name: "LyricStage ${{ github.ref_name }} - Windows Setup, Portable, Android APK & Extension"
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
 
   build-android-apk:
     name: Test & Build Android APK
@@ -119,35 +122,28 @@ jobs:
             cp dist-android/lyricstage-android.apk "dist-android/lyricstage-android-$GITHUB_REF_NAME.apk"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload Android APK assets directly to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
         with:
-          name: lyricstage-android
-          path: dist-android/*
-          retention-days: 14
+          name: "LyricStage ${{ github.ref_name }} - Windows Setup, Portable, Android APK & Extension"
+          files: dist-android/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
 
-  publish-release:
-    name: Publish GitHub Release
+  publish-checksums:
+    name: Publish SHA256SUMS.txt
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-windows-and-extension, build-android-apk]
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: lyricstage-windows
-          path: release-files
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: lyricstage-android
-          path: release-files
-
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-files
-        run: sha256sum * > SHA256SUMS.txt
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          name: "LyricStage ${{ github.ref_name }} - Windows Setup, Portable, Android APK & Extension"
-          files: release-files/*
-          generate_release_notes: true
-          fail_on_unmatched_files: true
+      - name: Download release assets & generate SHA256SUMS.txt
+        run: |
+          mkdir -p release-files
+          gh release download "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" -D release-files
+          cd release-files
+          rm -f SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt
+          gh release upload "${GITHUB_REF_NAME}" SHA256SUMS.txt -R "${GITHUB_REPOSITORY}" --clobber
