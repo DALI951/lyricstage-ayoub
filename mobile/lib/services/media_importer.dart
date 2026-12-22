@@ -5,6 +5,8 @@ import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 import '../models/song.dart';
 import 'gemini_client.dart';
 import 'library_repo.dart';
+import 'lyric_parser.dart';
+import 'lyrics_fetcher.dart';
 import 'phone_media_bridge.dart';
 
 final RegExp _uuidRe = RegExp(
@@ -219,12 +221,17 @@ class MediaImporter {
     return null;
   }
 
-  /// Auto-downloads a Suno track's audio from Cloud DB / Drive backup first (if provided),
-  /// then tries unencoded Suno CDN URLs. Never decodes/bypasses custom-encoded streams!
+  /// Auto-downloads a Suno track's audio:
+  ///  1) Cloud DB / Drive backup (if already stored)
+  ///  2) Paired PC LAN proxy (uses PC cache / Suno extractor)
+  ///  3) Suno clip JSON unencoded URLs + CDN/audiopipe mirrors
+  ///  4) On-device `yt-dlp` on the Suno song page (Android)
   static Future<File?> ensureSunoAudioCached(
     SongRecord song,
     LibraryRepository repo, {
     Future<File?> Function(SongRecord song)? fetchFromCloud,
+    Future<File?> Function(SongRecord song)? fetchFromPc,
+    void Function(String msg)? onProgress,
   }) async {
     final existing = repo.getAudioFile(song);
     if (existing != null) return existing;
@@ -240,13 +247,24 @@ class MediaImporter {
       } catch (_) {}
     }
 
+    // 2) Check paired PC on LAN if reachable
+    if (fetchFromPc != null) {
+      try {
+        onProgress?.call('Checking paired PC for Suno audio…');
+        final pcFile = await fetchFromPc(song);
+        if (pcFile != null && await pcFile.exists()) {
+          return pcFile;
+        }
+      } catch (_) {}
+    }
+
     final candidates = <String>[];
     final uuid = _uuidRe
         .firstMatch(song.externalId.isNotEmpty ? song.externalId : song.sourceUrl)
         ?.group(0)
         ?.toLowerCase();
 
-    // 2) Check public Suno clip metadata for any UNENCODED progressive stream
+    // 3) Check public Suno clip metadata for any UNENCODED progressive stream
     if (uuid != null) {
       final clip = await _fetchSunoClipJson(uuid);
       if (clip != null) {
@@ -280,10 +298,12 @@ class MediaImporter {
       candidates.addAll([
         'https://cdn1.suno.ai/$uuid.mp3',
         'https://cdn2.suno.ai/$uuid.mp3',
+        'https://audiopipe.suno.ai/?item_id=$uuid',
         'https://cdn1.suno.ai/$uuid.m4a',
       ]);
     }
 
+    onProgress?.call('Downloading Suno audio…');
     for (final url in candidates.toSet()) {
       try {
         final res = await http
@@ -314,6 +334,48 @@ class MediaImporter {
         // try next CDN mirror
       }
     }
+
+    // 4) On-device yt-dlp fallback for Suno pages
+    if (Platform.isAndroid) {
+      final pageUrl = song.sourceUrl.startsWith('http')
+          ? song.sourceUrl
+          : (uuid != null ? 'https://suno.com/song/$uuid' : '');
+      if (pageUrl.isNotEmpty) {
+        try {
+          onProgress?.call('Trying on-device yt-dlp for Suno…');
+          final dir = await repo.ensureSongMediaDir(song.id);
+          final res = await PhoneMediaBridge.ytDlpDownloadAudio(
+            url: pageUrl,
+            outputDir: dir.path,
+            filePrefix: 'suno_ytdlp_${DateTime.now().millisecondsSinceEpoch}',
+          );
+          if (res != null && await res.file.exists()) {
+            final bytes = await res.file.readAsBytes();
+            await res.file.delete().catchError((_) => res.file);
+            if (bytes.length >= 4096 && isValidAudioBytes(bytes)) {
+              final ext = res.ext;
+              final mime = LibraryRepository.mimeTypeForExt(ext);
+              final upd = await repo.saveLocalAudioBytes(
+                song.id,
+                bytes,
+                ext: ext,
+                mime: mime,
+                audioSource: 'suno-ytdlp',
+              );
+              if (upd != null) {
+                final savedFile = repo.getAudioFile(upd);
+                if (savedFile != null) {
+                  await exportSongAudioToMusicFolder(upd, savedFile,
+                      extOverride: ext, mimeOverride: mime);
+                  return savedFile;
+                }
+              }
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
     return null;
   }
 
@@ -417,6 +479,7 @@ class MediaImporter {
     String overrideLyrics = '',
     bool autoSync = true,
     Future<File?> Function(SongRecord song)? fetchFromCloud,
+    Future<File?> Function(SongRecord song)? fetchFromPc,
     void Function(String msg)? onProgress,
   }) async {
     if (!isSunoUrl(url)) {
@@ -564,11 +627,13 @@ class MediaImporter {
     );
     song = await repo.upsertSong(song, triggerSync: false);
 
-    onProgress?.call('Checking Cloud DB & Suno CDN for MP3…');
+    onProgress?.call('Downloading Suno audio…');
     final audioFile = await ensureSunoAudioCached(
       song,
       repo,
       fetchFromCloud: fetchFromCloud,
+      fetchFromPc: fetchFromPc,
+      onProgress: onProgress,
     );
     if (coverUrl.startsWith('https://')) {
       try {
@@ -692,23 +757,62 @@ class MediaImporter {
         if (ev is! Map) continue;
         final segs = ev['segs'];
         if (segs is! List) continue;
-        final text = segs
-            .whereType<Map>()
-            .map((s) => (s['utf8'] ?? '').toString())
-            .join()
-            .replaceAll(RegExp(r'\s+'), ' ')
-            .trim();
-        if (text.isEmpty) continue;
         final startMs = ((ev['tStartMs'] as num?) ?? 0).round();
         final durMs = ((ev['dDurationMs'] as num?) ?? 2400).round();
+        final endMs = startMs + (durMs > 300 ? durMs : 2000);
+
+        final buf = StringBuffer();
+        final segOffsets = <({int charPos, int timeMs})>[];
+        var nonSpaceChars = 0;
+        var hasInlineOffsets = false;
+        for (final s in segs) {
+          if (s is! Map) continue;
+          final raw = (s['utf8'] ?? '').toString();
+          if (raw.isEmpty) continue;
+          final offRaw = s['tOffsetMs'];
+          final offMs = offRaw is num ? offRaw.round() : 0;
+          if (offRaw is num && offMs > 0) hasInlineOffsets = true;
+          final cleanPiece = raw.replaceAll(RegExp(r'\s+'), ' ');
+          final pieceChars = cleanPiece.replaceAll(RegExp(r'\s+'), '').length;
+          if (pieceChars > 0) {
+            segOffsets.add((charPos: nonSpaceChars, timeMs: startMs + offMs));
+            nonSpaceChars += pieceChars;
+          }
+          buf.write(raw);
+        }
+        final text = buf.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+        if (text.isEmpty) continue;
+
+        List<BeatPoint>? beats;
+        if (hasInlineOffsets && segOffsets.length >= 2 && nonSpaceChars > 0) {
+          final pts = <BeatPoint>[];
+          for (final item in segOffsets) {
+            final p = (item.charPos / nonSpaceChars).clamp(0.0, 1.0);
+            final t = item.timeMs.clamp(startMs, endMs);
+            if (pts.isEmpty || (t > pts.last.timeMs && p >= pts.last.progress)) {
+              pts.add(BeatPoint(timeMs: t, progress: p));
+            }
+          }
+          if (pts.isNotEmpty) {
+            if (pts.first.progress > 0.001) {
+              pts.insert(0, BeatPoint(timeMs: startMs, progress: 0.0));
+            }
+            if (pts.last.progress < 0.999) {
+              pts.add(BeatPoint(timeMs: endMs, progress: 1.0));
+            }
+            if (pts.length >= 2) beats = pts;
+          }
+        }
+
         out.add(LyricCue(
           id: out.length,
           text: text,
           startMs: startMs,
-          endMs: startMs + (durMs > 300 ? durMs : 2000),
+          endMs: endMs,
+          beats: beats,
         ));
       }
-      return out;
+      return _clampOverlappingCues(out);
     }
 
     for (final t in ordered) {
@@ -730,6 +834,44 @@ class MediaImporter {
     }
 
     return (cues: const <LyricCue>[], lang: 'auto', tier: 'none', enMap: null);
+  }
+
+  static List<LyricCue> _clampOverlappingCues(List<LyricCue> input) {
+    if (input.length < 2) return input;
+    final out = <LyricCue>[];
+    for (var i = 0; i < input.length; i++) {
+      final cur = input[i];
+      final nextStart = i + 1 < input.length ? input[i + 1].startMs : null;
+      final endMs = (nextStart != null &&
+              nextStart > cur.startMs + 160 &&
+              cur.endMs > nextStart)
+          ? nextStart
+          : cur.endMs;
+      List<BeatPoint>? beats = cur.beats;
+      if (beats != null && beats.length >= 2 && endMs < cur.endMs) {
+        beats = [
+          for (final b in beats)
+            BeatPoint(
+              timeMs: b.timeMs > endMs ? endMs : b.timeMs,
+              progress: b.progress,
+            ),
+        ];
+      }
+      out.add(LyricCue(
+        id: i,
+        text: cur.text,
+        section: cur.section,
+        intensity: cur.intensity,
+        startMs: cur.startMs,
+        endMs: endMs,
+        words: cur.words,
+        vocalStartMs: cur.vocalStartMs,
+        vocalEndMs: cur.vocalEndMs > endMs ? endMs : cur.vocalEndMs,
+        beats: beats,
+        beatsOrigin: cur.beatsOrigin,
+      ));
+    }
+    return out;
   }
 
   static String _safeMusicFilename(String title, String suffix, String ext) {
@@ -1094,7 +1236,7 @@ class MediaImporter {
           }
           if (cues.isNotEmpty) {
             return (
-              cues: cues,
+              cues: _clampOverlappingCues(cues),
               lang: t.language.code,
               tier: t.isAutoGenerated ? 'asr' : 'manual',
             );
@@ -1118,6 +1260,7 @@ class MediaImporter {
     String model = 'gemini-3.5-flash-lite',
     bool autoTreatIfNoLyrics = true,
     Future<File?> Function(SongRecord song)? fetchFromCloud,
+    Future<File?> Function(SongRecord song)? fetchFromPc,
     void Function(String msg)? onProgress,
   }) async {
     if (!song.isYouTube) {
@@ -1147,14 +1290,100 @@ class MediaImporter {
       } catch (_) {}
     }
 
-    final dl = await _downloadYouTubeAudioFiles(
-      videoId: freshSong.youtubeId,
-      songId: freshSong.id,
-      title: freshSong.title,
-      artist: freshSong.artist,
-      repo: repo,
-      onProgress: onProgress,
-    );
+    ({File file, String ext, String mime, String musicDisplayPath})? dl;
+    Object? ytDlpErr;
+
+    // 2) Primary on-device engine on Android: bundled yt-dlp (stays up to date with YouTube)
+    if (Platform.isAndroid) {
+      try {
+        onProgress?.call('Downloading audio with on-device yt-dlp…');
+        final dir = await repo.ensureSongMediaDir(freshSong.id);
+        final res = await PhoneMediaBridge.ytDlpDownloadAudio(
+          url: 'https://www.youtube.com/watch?v=${freshSong.youtubeId}',
+          outputDir: dir.path,
+          filePrefix: 'ytdlp_${DateTime.now().millisecondsSinceEpoch}',
+        );
+        if (res != null && await res.file.exists() && await res.file.length() >= 4096) {
+          final head = await res.file.openRead(0, 16).fold<List<int>>([], (a, b) => a..addAll(b));
+          if (head.length < 12 || isValidAudioBytes(head)) {
+            final finalExt = res.ext;
+            final mime = LibraryRepository.mimeTypeForExt(finalExt);
+            final destFile = File('${dir.path}/audio$finalExt');
+            await for (final ent in dir.list()) {
+              if (ent is File) {
+                final base = ent.uri.pathSegments.last;
+                if (RegExp(r'^audio\.[a-z0-9]+$', caseSensitive: false).hasMatch(base) &&
+                    base != 'audio$finalExt') {
+                  try { await ent.delete(); } catch (_) {}
+                }
+              }
+            }
+            if (await destFile.exists()) await destFile.delete();
+            await res.file.rename(destFile.path);
+            onProgress?.call('Saving copy to Music/LyricStage/…');
+            final pubPath = await exportSongAudioToMusicFolder(
+              freshSong,
+              destFile,
+              extOverride: finalExt,
+              mimeOverride: mime,
+            );
+            dl = (
+              file: destFile,
+              ext: finalExt,
+              mime: mime,
+              musicDisplayPath: pubPath.isNotEmpty ? pubPath : 'App Cache/audio$finalExt',
+            );
+          } else {
+            await res.file.delete().catchError((_) => res.file);
+          }
+        }
+      } catch (e) {
+        ytDlpErr = e;
+      }
+    }
+
+    // 3) Fallback: ask paired LyricStage PC on LAN to download & stream back
+    if (dl == null && fetchFromPc != null) {
+      try {
+        onProgress?.call('Falling back to paired PC downloader…');
+        final pcFile = await fetchFromPc(freshSong);
+        if (pcFile != null && await pcFile.exists()) {
+          final latest = repo.getById(freshSong.id) ?? freshSong;
+          final ext = latest.localAudioFile.contains('.')
+              ? latest.localAudioFile.substring(latest.localAudioFile.lastIndexOf('.'))
+              : '.mp3';
+          final pubPath = await exportSongAudioToMusicFolder(latest, pcFile, extOverride: ext);
+          dl = (
+            file: pcFile,
+            ext: ext,
+            mime: LibraryRepository.mimeTypeForExt(ext),
+            musicDisplayPath: pubPath.isNotEmpty ? pubPath : 'Music/LyricStage/',
+          );
+        }
+      } catch (_) {}
+    }
+
+    // 4) Final fallback: direct youtube_explode_dart multi-client extractor
+    if (dl == null) {
+      try {
+        dl = await _downloadYouTubeAudioFiles(
+          videoId: freshSong.youtubeId,
+          songId: freshSong.id,
+          title: freshSong.title,
+          artist: freshSong.artist,
+          repo: repo,
+          onProgress: onProgress,
+        );
+      } catch (explodeErr) {
+        final detail = ytDlpErr != null
+            ? 'yt-dlp: ${ytDlpErr.toString().replaceFirst('Exception: ', '')}; direct: ${explodeErr.toString().replaceFirst('Exception: ', '')}'
+            : explodeErr.toString().replaceFirst('Exception: ', '');
+        throw Exception(
+          'Could not download YouTube audio ($detail). Try updating yt-dlp in the Sync tab or pairing with your PC.',
+        );
+      }
+    }
+
     var updated = (await repo.upsertSong(
       freshSong.copyWith(
         localAudioFile: 'audio${dl.ext}',
@@ -1217,6 +1446,7 @@ class MediaImporter {
     String model = 'gemini-3.5-flash-lite',
     bool autoSyncIfNoCaptions = true,
     Future<File?> Function(SongRecord song)? fetchFromCloud,
+    Future<File?> Function(SongRecord song)? fetchFromPc,
     void Function(String msg)? onProgress,
   }) async {
     final videoId = extractYouTubeId(url);
@@ -1313,6 +1543,7 @@ class MediaImporter {
         model: model,
         autoTreatIfNoLyrics: !skipCaptions && autoSyncIfNoCaptions,
         fetchFromCloud: fetchFromCloud,
+        fetchFromPc: fetchFromPc,
         onProgress: onProgress,
       );
       return res.song;
@@ -1382,7 +1613,44 @@ class MediaImporter {
     );
     song = saved ?? song;
 
-    if (autoSync && apiKey.isNotEmpty) {
+    // Auto-fetch embedded ID3/FLAC lyrics or free synced LRCLIB lyrics when none were provided!
+    if (song.rawLyrics.trim().isEmpty) {
+      final cachedFile = repo.getAudioFile(song);
+      onProgress?.call('Checking embedded ID3 tags & LRCLIB lyrics…');
+      try {
+        final found = await LyricsFetcher.resolveLocalTrackLyrics(
+          audioFile: cachedFile,
+          title: song.title,
+          artist: song.artist,
+          durationSec: song.durationSec,
+        );
+        if (found != null) {
+          final betterArtist = found.artist.isNotEmpty &&
+                  (song.artist.isEmpty ||
+                      song.artist.toLowerCase() == 'local track' ||
+                      song.artist.toLowerCase() == 'unknown')
+              ? found.artist
+              : song.artist;
+          if (found.found && found.cues.isNotEmpty) {
+            song = song.copyWith(
+              artist: betterArtist,
+              rawLyrics: found.rawLyrics,
+              cues: found.cues,
+              timingSource: found.timingSource,
+              durationSec: song.durationSec > 0 ? song.durationSec : found.durationSec,
+              syncConfidence: found.synced ? 0.92 : null,
+            );
+          } else if (betterArtist != song.artist) {
+            song = song.copyWith(artist: betterArtist);
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (autoSync &&
+        apiKey.isNotEmpty &&
+        song.timingSource != 'lrclib' &&
+        song.timingSource != 'id3-synced') {
       final cachedFile = repo.getAudioFile(song);
       if (cachedFile != null) {
         onProgress?.call('Syncing vocals once with Gemini AI…');
@@ -1410,5 +1678,186 @@ class MediaImporter {
       }
     }
     return repo.upsertSong(song);
+  }
+
+  /// PC-parity "Paste lyrics" import: builds a full song from a pasted lyric
+  /// block (`"Title" — dreamy synthpop, 92 bpm` + `[Verse]` …) with optional
+  /// audio/cover attachment. Works with no API key and no PC connection.
+  static Future<SongRecord> importPastedLyrics({
+    required String rawLyrics,
+    required LibraryRepository repo,
+    String title = '',
+    String artist = '',
+    String styleTags = '',
+    File? audioFile,
+    String audioDisplayName = '',
+    double durationSecHint = 0,
+    String apiKey = '',
+    String model = 'gemini-3.5-flash-lite',
+    bool autoSync = true,
+    void Function(String msg)? onProgress,
+  }) async {
+    if (rawLyrics.trim().isEmpty && audioFile == null) {
+      throw Exception('Paste your lyrics block (or attach an audio file) first.');
+    }
+
+    final parsed = parseLyricBlock(
+      rawLyrics,
+      title: title,
+      artist: artist,
+      styleTags: styleTags,
+      durationSec: durationSecHint > 0 ? durationSecHint : null,
+    );
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final id = LibraryRepository.createId('paste');
+    final hasAudio = audioFile != null;
+
+    var song = SongRecord(
+      id: id,
+      source: 'paste',
+      title: parsed.title,
+      artist: parsed.artist,
+      styleTags: parsed.styleTags,
+      displayTags: parsed.displayTags,
+      bpm: parsed.bpm,
+      durationSec: parsed.durationSec,
+      rawLyrics: parsed.rawLyrics,
+      cues: parsed.cues,
+      timingSource: parsed.cues.isNotEmpty ? 'bpm' : 'none',
+      audioMime: 'audio/mpeg',
+      audioSource: hasAudio ? 'upload' : '',
+      needsLanAudioTransfer: hasAudio,
+      createdAt: now,
+      updatedAt: now,
+    );
+    await repo.upsertSong(song, triggerSync: false);
+
+    if (hasAudio) {
+      final name = audioDisplayName.trim().isNotEmpty
+          ? audioDisplayName.trim()
+          : audioFile.path.split(RegExp(r'[\\/]')).last;
+      final extMatch =
+          RegExp(r'\.([a-z0-9]+)$', caseSensitive: false).firstMatch(name);
+      final ext =
+          extMatch != null ? '.${extMatch.group(1)!.toLowerCase()}' : '.mp3';
+      final mime = ext == '.m4a'
+          ? 'audio/mp4'
+          : ext == '.wav'
+              ? 'audio/wav'
+              : ext == '.ogg'
+                  ? 'audio/ogg'
+                  : ext == '.flac'
+                      ? 'audio/flac'
+                      : 'audio/mpeg';
+      onProgress?.call('Saving audio to local storage…');
+      try {
+        final bytes = await audioFile.readAsBytes();
+        final saved = await repo.saveLocalAudioBytes(
+          id,
+          bytes,
+          ext: ext,
+          mime: mime,
+          audioSource: 'upload',
+        );
+        if (saved != null) song = saved;
+      } catch (_) {}
+    }
+
+    if (hasAudio && autoSync && apiKey.isNotEmpty) {
+      final cachedFile = repo.getAudioFile(song);
+      if (cachedFile != null) {
+        onProgress?.call('Syncing word timings with Gemini AI…');
+        try {
+          final synced = await GeminiClient.syncAudioLyrics(
+            apiKey: apiKey,
+            model: model,
+            audioFile: cachedFile,
+            mimeType: song.audioMime,
+            title: song.title,
+            rawLyrics: song.rawLyrics,
+          );
+          if (synced.isNotEmpty) {
+            song = song.copyWith(
+              cues: synced,
+              timingSource: 'ai-line',
+              syncConfidence: 0.88,
+              syncModel: model,
+            );
+          }
+        } catch (_) {
+          // Keep the BPM-timed cues when Gemini is unavailable.
+        }
+      }
+    }
+
+    onProgress?.call('Saving song…');
+    return repo.upsertSong(song);
+  }
+
+  /// Optional auto-translate helper called after any import ONLY when enabled by
+  /// the user and a Gemini API key is configured.
+  static Future<SongRecord> maybeAutoTranslateSong({
+    required SongRecord song,
+    required LibraryRepository repo,
+    required bool enabled,
+    required String targetLang,
+    required String apiKey,
+    String model = 'gemini-3.5-flash-lite',
+    void Function(String msg)? onProgress,
+  }) async {
+    if (!enabled || apiKey.trim().isEmpty || song.cues.isEmpty) {
+      return song;
+    }
+    final clean = targetLang.trim();
+    final lower = clean.toLowerCase();
+    final String trackKey;
+    final String mode;
+    final String langArg;
+    final String label;
+    if (lower.isEmpty || lower == 'en' || lower == 'english') {
+      trackKey = 'english';
+      mode = 'english';
+      langArg = 'en';
+      label = 'English';
+    } else if (lower == 'phonetic') {
+      trackKey = 'phonetic';
+      mode = 'phonetic';
+      langArg = 'en';
+      label = 'Sounds Like';
+    } else {
+      final code = clean.startsWith('lang:') ? clean.substring(5) : clean;
+      trackKey = 'lang:$code';
+      mode = 'translate';
+      langArg = code;
+      label = code.toUpperCase();
+    }
+
+    if (LibraryRepository.isTrackCached(song.cues, song.tracks[trackKey])) {
+      return song;
+    }
+    onProgress?.call('Auto-translating lyrics to $label…');
+    try {
+      final map = await GeminiClient.transformTrack(
+        apiKey: apiKey.trim(),
+        model: model,
+        cues: song.cues,
+        mode: mode,
+        targetLang: langArg,
+      );
+      if (map.isNotEmpty) {
+        final normalized =
+            LibraryRepository.normalizeTrackMapForCache(song.cues, map);
+        final nextTracks = Map<String, Map<String, String>>.from(song.tracks);
+        nextTracks[trackKey] = normalized;
+        return await repo.upsertSong(
+          song.copyWith(tracks: nextTracks),
+          urgentSync: true,
+        );
+      }
+    } catch (_) {
+      // Never fail a song import if optional auto-translation hits a network/quota error
+    }
+    return song;
   }
 }

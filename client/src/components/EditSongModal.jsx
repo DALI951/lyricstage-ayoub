@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Image as ImageIcon, Loader2, Music, Upload, X } from 'lucide-react';
+import { Image as ImageIcon, Loader2, Music, Sparkles, Upload, X } from 'lucide-react';
 import { api } from '../lib/api.js';
 
 export default function EditSongModal({ open, song, onClose, onUpdated }) {
@@ -13,6 +13,8 @@ export default function EditSongModal({ open, song, onClose, onUpdated }) {
   const [audioFile, setAudioFile] = useState(null);
   const [coverFile, setCoverFile] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [fetchingLyrics, setFetchingLyrics] = useState(false);
+  const [fetchInfo, setFetchInfo] = useState('');
   const [error, setError] = useState('');
 
   const audioRef = useRef(null);
@@ -29,6 +31,7 @@ export default function EditSongModal({ open, song, onClose, onUpdated }) {
       setRecomputeMood(false);
       setAudioFile(null);
       setCoverFile(null);
+      setFetchInfo('');
       setError('');
     }
   }, [open, song]);
@@ -36,6 +39,54 @@ export default function EditSongModal({ open, song, onClose, onUpdated }) {
   if (!open || !song) return null;
 
   const lyricsChanged = rawLyrics !== (song.rawLyrics || '');
+
+  const handleFetchLyrics = async () => {
+    setFetchingLyrics(true);
+    setError('');
+    setFetchInfo('');
+    try {
+      const res = await api.fetchSongLyrics(song.id, {
+        title: title.trim() || song.title,
+        artist: artist.trim(),
+      });
+      if (res?.song) {
+        setRawLyrics(res.song.rawLyrics || '');
+        if (res.song.artist && !artist.trim()) setArtist(res.song.artist);
+        setReparseLyrics(false);
+        onUpdated(res.song);
+        setFetchInfo(
+          res.synced
+            ? `Fetched ${res.song.cues?.length || 0} synced lines (${res.source})!`
+            : `Fetched plain lyrics (${res.source}).`
+        );
+      }
+    } catch (err) {
+      setError(err.message || 'No matching lyrics found.');
+    } finally {
+      setFetchingLyrics(false);
+    }
+  };
+
+  const handleCleanMetadata = () => {
+    let rawT = title.trim();
+    let rawA = artist.trim();
+    // Strip common YouTube/download tags like (Official Music Video), [4K], [Lyrics]
+    rawT = rawT
+      .replace(/\s*[\(\[](?:official\s*(?:music\s*)?video|official\s*audio|lyric(?:s)?\s*video|lyrics?|mv|hd|4k|hq|audio|remastered|visualizer|explicit)[\)\]]/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    // Split "Artist - Title" when artist is empty or generic
+    if ((!rawA || /^local track$|^unknown$/i.test(rawA)) && /\s[-–—]\s/.test(rawT)) {
+      const parts = rawT.split(/\s[-–—]\s/);
+      if (parts.length >= 2 && parts[0].trim() && parts.slice(1).join(' - ').trim()) {
+        rawA = parts[0].trim();
+        rawT = parts.slice(1).join(' - ').trim();
+      }
+    }
+    setTitle(rawT);
+    setArtist(rawA);
+    setFetchInfo('Cleaned title & artist metadata — click Save Changes to apply.');
+  };
 
   const handleSave = async (e) => {
     e.preventDefault();
@@ -86,7 +137,17 @@ export default function EditSongModal({ open, song, onClose, onUpdated }) {
 
           <div className="field-row-3">
             <div>
-              <label className="field-label">Title</label>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                <label className="field-label" style={{ marginBottom: 0 }}>Title</label>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={handleCleanMetadata}
+                  title="Strip (Official Video) tags and split Artist - Title"
+                >
+                  <Sparkles size={11} /> Clean
+                </button>
+              </div>
               <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} required />
             </div>
             <div>
@@ -165,7 +226,20 @@ export default function EditSongModal({ open, song, onClose, onUpdated }) {
           </div>
 
           <div>
-            <label className="field-label">Lyrics Block</label>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 8 }}>
+              <label className="field-label" style={{ marginBottom: 0 }}>Lyrics Block</label>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={handleFetchLyrics}
+                disabled={fetchingLyrics || saving}
+                title="Check embedded ID3 tags and free LRCLIB synced lyrics"
+              >
+                {fetchingLyrics ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+                {fetchingLyrics ? 'Searching LRCLIB…' : 'Fetch Synced Lyrics (LRCLIB / ID3)'}
+              </button>
+            </div>
+            {fetchInfo && <div className="alert-banner alert-good" style={{ marginBottom: 8 }}>{fetchInfo}</div>}
             <textarea
               rows={9}
               className="lyric-textarea"

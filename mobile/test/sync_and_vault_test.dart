@@ -142,19 +142,19 @@ void main() {
 
   test('SyncManager parses multi-IP pair links & unpadded ls-setup-v1 codes', () async {
     final parsed = SyncManager.parsePairLink(
-      'lyricstage://pair?url=http%3A%2F%2F10.235.107.40%3A4785&urls=http%3A%2F%2F10.235.107.40%3A4785%2Chttp%3A%2F%2F192.168.1.154%3A4785&code=847291',
+      'lyricstage://pair?url=http%3A%2F%2F10.0.0.25%3A4785&urls=http%3A%2F%2F10.0.0.25%3A4785%2Chttp%3A%2F%2F192.168.1.50%3A4785&code=847291',
     );
     expect(parsed, isNotNull);
     expect(parsed!.code, '847291');
-    expect(parsed.url, 'http://10.235.107.40:4785');
+    expect(parsed.url, 'http://10.0.0.25:4785');
     expect(parsed.urls.length, 2);
-    expect(parsed.urls[1], 'http://192.168.1.154:4785');
+    expect(parsed.urls[1], 'http://192.168.1.50:4785');
 
     // Simulate Node unpadded base64url (Buffer.toString('base64url'))
     final env = await CryptoVault.encryptEnvelope(
       {
         'apiKey': 'test-gemini-key',
-        'cloudSync': {'enabled': true, 'repo': 'DALI951/lyricstage-sync', 'token': 'tok_123'},
+        'cloudSync': {'enabled': true, 'repo': 'example-user/lyricstage-sync', 'token': 'tok_123'},
       },
       '778899',
     );
@@ -164,7 +164,7 @@ void main() {
       '778899',
     );
     expect(decoded['apiKey'], 'test-gemini-key');
-    expect((decoded['cloudSync'] as Map)['repo'], 'DALI951/lyricstage-sync');
+    expect((decoded['cloudSync'] as Map)['repo'], 'example-user/lyricstage-sync');
     expect(
       () => SyncManager.decodeEncryptedSetupCode('ls-setup-v1:$unpadded', '000000'),
       throwsException,
@@ -176,12 +176,12 @@ void main() {
     expect(UpdaterService.compareSemver('v2.3.0', '2.3.0'), 0);
     expect(UpdaterService.compareSemver('v2.2.9', '2.3.0'), lessThan(0));
     expect(
-      SyncManager.normalizeCloudDbUrl('https://modali.powerpme.com/lyricstage/'),
-      'https://modali.powerpme.com/lyricstage/api.php',
+      SyncManager.normalizeCloudDbUrl('https://sync.example.com/lyricstage/'),
+      'https://sync.example.com/lyricstage/api.php',
     );
     expect(
-      SyncManager.normalizeCloudDbUrl('https://modali.powerpme.com/lyricstage/api.php?x=1'),
-      'https://modali.powerpme.com/lyricstage/api.php',
+      SyncManager.normalizeCloudDbUrl('https://sync.example.com/lyricstage/api.php?x=1'),
+      'https://sync.example.com/lyricstage/api.php',
     );
     final ytSong = SongRecord(
       id: 'yt_1',

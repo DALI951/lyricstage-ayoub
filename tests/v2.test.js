@@ -101,6 +101,7 @@ describe('LyricStage v2.0 playlists, search & backup (isolated temp dir)', () =>
   it('supports playlist CRUD, full-library lyric search, and backup/restore', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ls-v2-test-'));
     process.env.LYRICSTAGE_DATA_DIR = tmpDir;
+    process.env.LYRICSTAGE_OWNER_PROFILE = '';
     const store = await import(`../server/lib/library-store.js?t=${Date.now()}`);
     try {
       const s = store.upsertSong({
@@ -291,14 +292,14 @@ describe('LyricStage v2.1.0 dual sync, tombstones & encrypted vault', () => {
 
       // Multi-IP pairing link carries primary url + comma-separated candidate urls
       const multiPair = syncSvc.createPairingSession({
-        lanUrl: 'http://10.235.107.40:4785',
-        lanUrls: ['http://10.235.107.40:4785', 'http://192.168.1.154:4785'],
+        lanUrl: 'http://10.0.0.25:4785',
+        lanUrls: ['http://10.0.0.25:4785', 'http://192.168.1.50:4785'],
       });
-      assert.equal(multiPair.lanUrl, 'http://10.235.107.40:4785');
+      assert.equal(multiPair.lanUrl, 'http://10.0.0.25:4785');
       assert.equal(multiPair.lanUrls.length, 2);
       const parsedPair = new URL(multiPair.deepLink);
-      assert.equal(parsedPair.searchParams.get('url'), 'http://10.235.107.40:4785');
-      assert.equal(parsedPair.searchParams.get('urls'), 'http://10.235.107.40:4785,http://192.168.1.154:4785');
+      assert.equal(parsedPair.searchParams.get('url'), 'http://10.0.0.25:4785');
+      assert.equal(parsedPair.searchParams.get('urls'), 'http://10.0.0.25:4785,http://192.168.1.50:4785');
       assert.equal(parsedPair.searchParams.get('code'), multiPair.code);
 
       // Permanent translation caching tolerates skipped symbol-only lines ("♪", "...")
@@ -352,19 +353,19 @@ describe('LyricStage v2.1.0 dual sync, tombstones & encrypted vault', () => {
       cfgMod.writeSettings({
         apiKey: 'fake-gemini-key-000000000000',
         cloudSyncEnabled: true,
-        cloudSyncRepo: 'DALI951/lyricstage-sync',
+        cloudSyncRepo: 'example-user/lyricstage-sync',
         cloudSyncToken: 'fake-cloud-token-000000',
       });
       const sc = syncSvc.createEncryptedSetupCode({
         pin: '654321',
-        lanUrls: ['http://10.235.107.40:4785'],
+        lanUrls: ['http://10.0.0.25:4785'],
       });
       assert.ok(sc.setupCode.startsWith('ls-setup-v1:'));
       assert.equal(sc.setupCode.includes('fake-gemini-key'), false);
       assert.equal(sc.setupCode.includes('fake-cloud-token'), false);
       const decSc = syncSvc.decodeEncryptedSetupCode(sc.setupCode, '654321');
       assert.equal(decSc.apiKey, 'fake-gemini-key-000000000000');
-      assert.equal(decSc.cloudSync.repo, 'DALI951/lyricstage-sync');
+      assert.equal(decSc.cloudSync.repo, 'example-user/lyricstage-sync');
       assert.throws(() => syncSvc.decodeEncryptedSetupCode(sc.setupCode, '000000'), /Wrong passphrase/);
 
       // LAN interface ranking prefers active Wi-Fi over Ethernet and ignores virtual/APIPA
@@ -372,8 +373,8 @@ describe('LyricStage v2.1.0 dual sync, tombstones & encrypted vault', () => {
       const ranked = srvMod.rankLanInterfaces(
         {
           'vEthernet (WSL)': [{ family: 'IPv4', internal: false, address: '172.24.0.1' }],
-          Ethernet: [{ family: 'IPv4', internal: false, address: '192.168.1.154' }],
-          'Wi-Fi': [{ family: 'IPv4', internal: false, address: '10.235.107.40' }],
+          Ethernet: [{ family: 'IPv4', internal: false, address: '192.168.1.50' }],
+          'Wi-Fi': [{ family: 'IPv4', internal: false, address: '10.0.0.25' }],
           APIPA: [{ family: 'IPv4', internal: false, address: '169.254.12.34' }],
           Loopback: [{ family: 'IPv4', internal: true, address: '127.0.0.1' }],
         },
@@ -381,17 +382,42 @@ describe('LyricStage v2.1.0 dual sync, tombstones & encrypted vault', () => {
       );
       assert.equal(ranked.length, 2);
       assert.equal(ranked[0].name, 'Wi-Fi');
-      assert.equal(ranked[0].url, 'http://10.235.107.40:4785');
+      assert.equal(ranked[0].url, 'http://10.0.0.25:4785');
       assert.equal(ranked[1].name, 'Ethernet');
 
-      // Windows release updater MUST pick windows-portable ZIP, never lyricstage-extension.zip!
+      // Windows release updater picks best Windows asset (Setup exe > Portable exe > portable zip), never extension/apk.
       const picked = srvMod.pickWindowsReleaseAsset([
         { name: 'lyricstage-android-v2.3.0.apk', browser_download_url: 'https://x/a.apk' },
         { name: 'lyricstage-extension.zip', browser_download_url: 'https://x/ext.zip' },
         { name: 'lyricstage-windows-portable.zip', browser_download_url: 'https://x/win.zip' },
         { name: 'lyricstage-windows-v2.3.0.zip', browser_download_url: 'https://x/winv.zip' },
       ]);
-      assert.equal(picked?.name, 'lyricstage-windows-portable.zip');
+      assert.equal(picked?.asset?.name, 'lyricstage-windows-portable.zip');
+      assert.equal(picked?.kind, 'zip');
+
+      // Prefers Setup installer when present (in-place upgrade, keeps user data)
+      const pickedSetup = srvMod.pickWindowsReleaseAsset([
+        { name: 'LyricStage-Portable-2.5.0.exe', browser_download_url: 'https://x/portable.exe' },
+        { name: 'LyricStage-Setup-2.5.0.exe', browser_download_url: 'https://x/setup.exe' },
+        { name: 'lyricstage-extension.zip', browser_download_url: 'https://x/ext.zip' },
+      ]);
+      assert.equal(pickedSetup?.asset?.name, 'LyricStage-Setup-2.5.0.exe');
+      assert.equal(pickedSetup?.kind, 'setup-exe');
+
+      // The asset must match HOW this copy runs, or the update installs a
+      // different app next to it (source layout -> Setup exe = empty library).
+      const allWin = [
+        { name: 'LyricStage-Portable-2.5.0.exe', browser_download_url: 'https://x/portable.exe' },
+        { name: 'LyricStage-Setup-2.5.0.exe', browser_download_url: 'https://x/setup.exe' },
+        { name: 'lyricstage-windows-portable.zip', browser_download_url: 'https://x/win.zip' },
+      ];
+      assert.equal(srvMod.pickWindowsReleaseAsset(allWin, 'installed').kind, 'setup-exe');
+      assert.equal(srvMod.pickWindowsReleaseAsset(allWin, 'portable').kind, 'portable-exe');
+      assert.equal(srvMod.pickWindowsReleaseAsset(allWin, 'source').kind, 'zip');
+      assert.equal(srvMod.pickWindowsReleaseAsset(allWin.slice(0, 2), 'source').kind, 'none');
+      assert.equal(srvMod.detectWindowsRuntime({ PORTABLE_EXECUTABLE_FILE: 'C:\\x.exe' }, { electron: '30' }), 'portable');
+      assert.equal(srvMod.detectWindowsRuntime({}, { electron: '30' }), 'installed');
+      assert.equal(srvMod.detectWindowsRuntime({}, { node: '22' }), 'source');
 
       // Music folder mirror + MP3 upgrade cleanup + auto-matching
       const musicMod = await import('../server/lib/music-folder.js');
@@ -443,6 +469,19 @@ describe('LyricStage v2.1.0 dual sync, tombstones & encrypted vault', () => {
       const bkRes = await cms.syncWithDriveBackup({ mirrorToMusic: false });
       assert.equal(bkRes.ok, true);
       assert.equal(fs.existsSync(path.join(drvDir, 'lyricstage-sync.json')), true);
+
+      // Default display language & optional auto-translate settings persist cleanly
+      assert.equal(cfgMod.DEFAULT_SETTINGS.defaultLyricTrack, 'original');
+      assert.equal(cfgMod.DEFAULT_SETTINGS.autoTranslateOnImport, false);
+      assert.equal(cfgMod.DEFAULT_SETTINGS.autoTranslateLang, 'en');
+      const savedLang = cfgMod.writeSettings({
+        defaultLyricTrack: 'lang:fr',
+        autoTranslateOnImport: true,
+        autoTranslateLang: 'fr',
+      });
+      assert.equal(savedLang.defaultLyricTrack, 'lang:fr');
+      assert.equal(savedLang.autoTranslateOnImport, true);
+      assert.equal(savedLang.autoTranslateLang, 'fr');
     } finally {
       delete process.env.LYRICSTAGE_DATA_DIR;
       fs.rmSync(tmpDir, { recursive: true, force: true });

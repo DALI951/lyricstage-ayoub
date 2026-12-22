@@ -46,13 +46,11 @@ export default function LoginGate({
   onClose,
   onSignedIn,
 }) {
-  const [serverUrl, setServerUrl] = useState(
-    authStatus?.serverUrl || ''
-  );
+  const [serverUrl, setServerUrl] = useState(authStatus?.serverUrl || '');
   const [email, setEmail] = useState(authStatus?.defaultEmail || '');
   const [password, setPassword] = useState('');
   const [directToken, setDirectToken] = useState('');
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(!authStatus?.serverUrl);
   const [useTokenMode, setUseTokenMode] = useState(false);
 
   const [busy, setBusy] = useState(false);
@@ -64,6 +62,7 @@ export default function LoginGate({
     if (!open) return;
     if (authStatus?.serverUrl) setServerUrl(authStatus.serverUrl);
     if (authStatus?.defaultEmail) setEmail(authStatus.defaultEmail);
+    setShowAdvanced(!authStatus?.serverUrl);
     setError('');
     setInfo('');
     setWaitingGoogle(false);
@@ -220,7 +219,7 @@ export default function LoginGate({
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder=""
+                  placeholder="you@example.com"
                   required
                 />
               </label>
@@ -275,13 +274,18 @@ export default function LoginGate({
                 {showAdvanced ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                 Server &amp; Token Options
               </button>
-
-              {canDismiss && (
-                <button type="button" className="login-gate-link" onClick={onClose}>
-                  Use Offline / Skip
-                </button>
-              )}
             </div>
+
+            {canDismiss && (
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ marginTop: 12, width: '100%', justifyContent: 'center' }}
+                onClick={onClose}
+              >
+                Continue Offline (Local Only — no account needed)
+              </button>
+            )}
 
             {showAdvanced && (
               <div className="login-gate-advanced">
@@ -293,7 +297,7 @@ export default function LoginGate({
                     type="url"
                     value={serverUrl}
                     onChange={(e) => setServerUrl(e.target.value)}
-                    placeholder=""
+                    placeholder="https://your-server.example.com/lyricstage/api.php"
                   />
                 </label>
                 <label className="login-gate-toggle">

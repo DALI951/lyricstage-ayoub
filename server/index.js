@@ -10,13 +10,13 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   CLIENT_DIST_DIR,
+  DATA_DIR,
   DEFAULT_CLOUD_DB_URL,
   DEFAULT_OWNER_EMAIL,
   DEFAULT_PORT,
   SOLO_EDITION,
   ROOT_DIR,
   ensureDataDirs,
-  importKeyFromExtension,
   readSettings,
   resolveApiKey,
   resolveCloudDbToken,
@@ -25,6 +25,12 @@ import {
   sanitizeSettingsForClient,
   writeSettings,
 } from './lib/config.js';
+import {
+  computeFileSha256,
+  downloadFileResumable,
+  readReadyUpdate,
+  saveReadyUpdate,
+} from './lib/update-downloader.js';
 import {
   completeGoogleAuthCallback,
   createGoogleAuthStart,
@@ -36,6 +42,7 @@ import {
   resolveServerUrl,
 } from './lib/auth-service.js';
 import {
+  analyzeLibraryHealth,
   createPlaylist,
   createSongId,
   deletePlaylist,
@@ -102,6 +109,16 @@ import {
   resolveMusicFolderDir,
 } from './lib/music-folder.js';
 import { parseSubtitleAuto } from './lib/subtitle-io.js';
+import { resolveLocalTrackLyrics } from './lib/local-lyrics.js';
+import { isSparseOrNonVocalCaptions, refineCuesWithAudioCadence } from './lib/vocal-cadence.js';
+import {
+  detectStemEngine,
+  getStemJob,
+  removeSongStemFiles,
+  resolveCachedStems,
+  separateSongStems,
+} from './lib/stem-separator.js';
+import { renderSongLyricVideo, VIDEO_ASPECTS } from './lib/video-exporter.js';
 import { extractDisplayTags, parseLyricBlock } from './lib/lyric-block-parser.js';
 import { clonePreset, hexToRgba, inferMood, listMoodPresets, MOOD_PRESETS } from './lib/mood-engine.js';
 import { downloadRemoteAudioUrl, downloadSunoAssets, fetchSunoSong, isSunoUrl, isValidRawAudioBuffer } from './lib/suno-extractor.js';
@@ -470,22 +487,43 @@ app.get('/api/network-info', (_req, res) => {
     localUrl: `http://127.0.0.1:${port}`,
     lanUrls: interfaces.map((i) => i.url),
     lanInterfaces: interfaces,
+    tvLocalUrl: `http://127.0.0.1:${port}/tv`,
+    tvLanUrls: interfaces.map((i) => `${i.url}/tv`),
+    sseClients: _sseClients.size,
     hasFfmpeg: Boolean(findFfmpegBinary()),
   });
 });
 
-export function pickWindowsReleaseAsset(assets) {
+/**
+ * How this copy of LyricStage is running on Windows, which decides the only
+ * update asset that can actually replace it:
+ * - 'installed': Electron NSIS install -> Setup exe (upgrade in place, data in %APPDATA%).
+ * - 'portable' : electron-builder portable exe -> new portable exe copied over the old file.
+ * - 'source'   : plain `node server/index.js` source layout -> legacy ZIP (data/ next to it).
+ * Launching the Setup exe from a source-layout install used to install a
+ * second, separate app whose %APPDATA% library was empty.
+ */
+export function detectWindowsRuntime(env = process.env, versions = process.versions) {
+  if (env.PORTABLE_EXECUTABLE_FILE) return 'portable';
+  if (versions?.electron) return 'installed';
+  return 'source';
+}
+
+export function pickWindowsReleaseAsset(assets, runtime) {
   const list = Array.isArray(assets) ? assets : [];
-  return (
-    list.find((a) => /^lyricstage-windows-portable\.zip$/i.test(a?.name || '')) ||
-    list.find((a) => /windows/i.test(a?.name || '') && /\.(zip|exe)$/i.test(a?.name || '')) ||
-    list.find(
-      (a) =>
-        /\.(zip|exe)$/i.test(a?.name || '') &&
-        !/extension|android|apk|source/i.test(a?.name || '')
-    ) ||
-    null
-  );
+  const setup = list.find((a) => /^LyricStage-Setup-.*\.exe$/i.test(a?.name || ''));
+  const portableExe = list.find((a) => /^LyricStage-Portable-.*\.exe$/i.test(a?.name || ''));
+  const portableZip = list.find((a) => /^lyricstage-windows-portable\.zip$/i.test(a?.name || ''));
+  const anyWin = list.find((a) => /windows|lyricstage/i.test(a?.name || '') && /\.(zip|exe)$/i.test(a?.name || '') && !/extension|android|apk|source/i.test(a?.name || ''));
+  const kindOf = (a) =>
+    !a ? 'none' : a === setup ? 'setup-exe' : a === portableExe ? 'portable-exe' : a === portableZip ? 'zip' : 'file';
+  let asset;
+  if (runtime === 'source') asset = portableZip || null;
+  else if (runtime === 'portable') asset = portableExe || setup || null;
+  else if (runtime === 'installed') asset = setup || portableExe || null;
+  // No runtime given: prefer Setup installer, then portable exe, then zip.
+  else asset = setup || portableExe || portableZip || anyWin || null;
+  return { asset, kind: kindOf(asset) };
 }
 
 async function fetchLatestGitHubRelease() {
@@ -513,6 +551,176 @@ async function fetchLatestGitHubRelease() {
   return { status: 200, release: await r.json() };
 }
 
+const UPDATES_DIR = path.join(DATA_DIR, 'updates');
+let _updateDownloadState = { status: 'idle' };
+let _updateDownloadPromise = null;
+
+function getEffectiveUpdateDownloadState() {
+  if (
+    _updateDownloadState.status === 'downloading' ||
+    _updateDownloadState.status === 'waiting_network' ||
+    _updateDownloadState.status === 'verifying'
+  ) {
+    return _updateDownloadState;
+  }
+  const ready = readReadyUpdate(UPDATES_DIR, APP_VERSION);
+  if (ready) return ready;
+  return _updateDownloadState.status === 'ready' ? { status: 'idle' } : _updateDownloadState;
+}
+
+function publishPcUpdateState(next) {
+  _updateDownloadState = { ...next, ts: Date.now() };
+  broadcastSse('update_progress', _updateDownloadState);
+}
+
+async function verifyAssetSha256(filePath, checksumUrl, assetName) {
+  if (!checksumUrl || !assetName) return { verified: false, mismatch: false };
+  try {
+    const sr = await fetch(checksumUrl, {
+      redirect: 'follow',
+      headers: { 'User-Agent': `LyricStage-Updater/${APP_VERSION}` },
+      signal: AbortSignal.timeout(15000),
+    }).catch(() => null);
+    if (!sr?.ok) return { verified: false, mismatch: false };
+    const txt = await sr.text();
+    const line = txt
+      .split(/\r?\n/)
+      .find((l) => l.trim().endsWith(` ${assetName}`) || l.trim().endsWith(`*${assetName}`));
+    if (!line) return { verified: false, mismatch: false };
+    const expected = line.trim().split(/\s+/)[0].toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(expected)) return { verified: false, mismatch: false };
+    const actual = await computeFileSha256(filePath);
+    if (expected !== actual) return { verified: false, mismatch: true };
+    return { verified: true, mismatch: false };
+  } catch {
+    return { verified: false, mismatch: false };
+  }
+}
+
+function startBackgroundPcUpdateDownload(info) {
+  if (
+    !info?.hasUpdate ||
+    !info?.canSelfInstall ||
+    !info?.downloadUrl ||
+    !info?.assetName
+  ) {
+    return null;
+  }
+  const existingReady = readReadyUpdate(UPDATES_DIR, APP_VERSION);
+  if (existingReady && compareSemver(existingReady.tag, info.latestTag) >= 0) {
+    publishPcUpdateState(existingReady);
+    try {
+      globalThis.__lyricstageOnUpdateReady?.(existingReady);
+    } catch {
+      // ignore
+    }
+    return Promise.resolve(existingReady);
+  }
+  if (_updateDownloadPromise && _updateDownloadState.tag === info.latestTag) {
+    return _updateDownloadPromise;
+  }
+
+  const destPath = path.join(UPDATES_DIR, path.basename(info.assetName));
+  _updateDownloadPromise = (async () => {
+    try {
+      publishPcUpdateState({
+        status: 'downloading',
+        tag: info.latestTag,
+        assetName: info.assetName,
+        progress: 0.02,
+        bytesDownloaded: 0,
+        totalBytes: info.assetSizeBytes || 0,
+        label: `Downloading ${info.latestTag} in background…`,
+      });
+      const dl = await downloadFileResumable({
+        url: info.downloadUrl,
+        destPath,
+        expectedSize: info.assetSizeBytes || 0,
+        userAgent: `LyricStage-Updater/${APP_VERSION}`,
+        maxAttempts: 18,
+        onProgress: (p) => {
+          const pct = Math.round((p.progress || 0) * 100);
+          const mb = ((p.bytesDownloaded || 0) / (1024 * 1024)).toFixed(1);
+          const label =
+            p.status === 'waiting_network'
+              ? `Network changed — saved ${pct}% (${mb} MB), resuming ${info.latestTag}…`
+              : `Downloading ${info.latestTag} · ${pct}% (${mb} MB)`;
+          publishPcUpdateState({
+            status: p.status,
+            tag: info.latestTag,
+            assetName: info.assetName,
+            progress: p.progress || 0,
+            bytesDownloaded: p.bytesDownloaded || 0,
+            totalBytes: p.totalBytes || info.assetSizeBytes || 0,
+            label,
+          });
+        },
+      });
+      publishPcUpdateState({
+        status: 'verifying',
+        tag: info.latestTag,
+        assetName: info.assetName,
+        progress: 0.98,
+        bytesDownloaded: dl.sizeBytes,
+        totalBytes: dl.sizeBytes,
+        label: `Verifying ${info.latestTag} checksum…`,
+      });
+      const chk = await verifyAssetSha256(dl.filePath, info.checksumUrl, info.assetName);
+      if (chk.mismatch) {
+        try {
+          fs.unlinkSync(dl.filePath);
+        } catch {
+          // ignore
+        }
+        publishPcUpdateState({
+          status: 'error',
+          tag: info.latestTag,
+          label: 'SHA-256 verification failed — aborted safely.',
+          error: 'SHA-256 mismatch',
+        });
+        return null;
+      }
+      const readyMeta = {
+        status: 'ready',
+        tag: info.latestTag,
+        assetName: info.assetName,
+        assetKind: info.assetKind || 'setup-exe',
+        filePath: dl.filePath,
+        verifiedSha256: chk.verified,
+        bytesDownloaded: dl.sizeBytes,
+        totalBytes: dl.sizeBytes,
+        progress: 1,
+        label: `Update ${info.latestTag} downloaded & ready — click Install Update`,
+        releaseUrl: info.releaseUrl || '',
+      };
+      saveReadyUpdate(UPDATES_DIR, readyMeta);
+      publishPcUpdateState(readyMeta);
+      try {
+        globalThis.__lyricstageOnUpdateReady?.(readyMeta);
+      } catch {
+        // ignore
+      }
+      return readyMeta;
+    } catch (err) {
+      publishPcUpdateState({
+        status: 'error',
+        tag: info.latestTag,
+        label: `Download paused (${err?.message || 'network'}) — click Install to resume`,
+        error: err?.message || 'Download interrupted',
+      });
+      return null;
+    } finally {
+      _updateDownloadPromise = null;
+    }
+  })();
+
+  return _updateDownloadPromise;
+}
+
+app.get('/api/update/status', (_req, res) => {
+  res.json({ ok: true, state: getEffectiveUpdateDownloadState() });
+});
+
 app.get('/api/update/check', async (req, res) => {
   if (SOLO_EDITION) {
     return res.json({
@@ -529,14 +737,27 @@ app.get('/api/update/check', async (req, res) => {
     });
   }
   const force = req.query.force === '1';
+  const dlState = getEffectiveUpdateDownloadState();
   if (!force && _updateCache.data && Date.now() - _updateCache.at < 30 * 60 * 1000) {
-    return res.json(_updateCache.data);
+    return res.json({ ..._updateCache.data, downloadState: dlState });
   }
   try {
     const { status, release: j } = await fetchLatestGitHubRelease();
     if (status === 404 || !j) {
       if (status !== 404) {
-        return res.status(502).json({ ok: false, error: `GitHub returned HTTP ${status}` });
+        if (dlState.status === 'ready') {
+          return res.json({
+            ok: true,
+            currentVersion: APP_VERSION,
+            latestTag: dlState.tag,
+            hasUpdate: true,
+            canSelfInstall: process.platform === 'win32' && !fs.existsSync(path.join(ROOT_DIR, '.git')),
+            assetName: dlState.assetName,
+            releaseUrl: dlState.releaseUrl || `https://github.com/${GITHUB_REPO}/releases`,
+            downloadState: dlState,
+          });
+        }
+        return res.status(502).json({ ok: false, error: `GitHub returned HTTP ${status}`, downloadState: dlState });
       }
       const data = {
         ok: true,
@@ -550,11 +771,12 @@ app.get('/api/update/check', async (req, res) => {
         notes: '',
       };
       _updateCache = { at: Date.now(), data };
-      return res.json(data);
+      return res.json({ ...data, downloadState: dlState });
     }
     const tag = String(j.tag_name || `v${APP_VERSION}`);
     const assets = Array.isArray(j.assets) ? j.assets : [];
-    const winAsset = pickWindowsReleaseAsset(assets);
+    const winPick = pickWindowsReleaseAsset(assets, detectWindowsRuntime());
+    const winAsset = winPick.asset;
     const apkAsset =
       assets.find((a) => /^lyricstage-android\.apk$/i.test(a?.name || '')) ||
       assets.find((a) => /\.apk$/i.test(a?.name || '')) ||
@@ -569,6 +791,7 @@ app.get('/api/update/check', async (req, res) => {
       releaseUrl: j.html_url || `https://github.com/${GITHUB_REPO}/releases`,
       downloadUrl: winAsset?.browser_download_url || j.html_url || '',
       assetName: winAsset?.name || '',
+      assetKind: winPick.kind,
       assetSizeBytes: Number(winAsset?.size) || 0,
       apkUrl: apkAsset?.browser_download_url || '',
       checksumUrl: sumAsset?.browser_download_url || '',
@@ -578,140 +801,235 @@ app.get('/api/update/check', async (req, res) => {
       notes: String(j.body || '').slice(0, 1500),
     };
     _updateCache = { at: Date.now(), data };
-    return res.json(data);
+    if (data.hasUpdate && data.canSelfInstall) {
+      startBackgroundPcUpdateDownload(data);
+    }
+    return res.json({ ...data, downloadState: getEffectiveUpdateDownloadState() });
   } catch (err) {
+    if (dlState.status === 'ready') {
+      return res.json({
+        ok: true,
+        currentVersion: APP_VERSION,
+        latestTag: dlState.tag,
+        hasUpdate: true,
+        canSelfInstall: process.platform === 'win32' && !fs.existsSync(path.join(ROOT_DIR, '.git')),
+        assetName: dlState.assetName,
+        releaseUrl: dlState.releaseUrl || `https://github.com/${GITHUB_REPO}/releases`,
+        downloadState: dlState,
+      });
+    }
     return res.json({
       ok: false,
       currentVersion: APP_VERSION,
       latestTag: `v${APP_VERSION}`,
       hasUpdate: false,
       error: err?.message || 'Could not reach GitHub.',
+      downloadState: dlState,
     });
   }
 });
 
-// One-click Windows portable in-place self-updater (verifies SHA-256 & strictly preserves data/!)
+// One-click Windows self-updater (resumable HTTP Range download, SHA-256 verify, preserves %APPDATA%\LyricStage).
+// If the installer was already downloaded in the background, launches immediately!
 app.post('/api/update/install', requireLocalOnly, async (req, res) => {
   res.locals.skipAutoSync = true;
   if (process.platform !== 'win32') {
-    return res.status(400).json({ error: 'In-place ZIP self-update is supported on Windows portable installs only.' });
+    return res.status(400).json({ error: 'In-app self-update is supported on Windows only. Download the latest release from GitHub.' });
   }
   if (fs.existsSync(path.join(ROOT_DIR, '.git')) && !req.body?.allowDevRepo) {
     return res.status(400).json({
-      error: 'Running inside a Git developer checkout — use `git pull` instead (or update your portable install).',
+      error: 'Running inside a Git developer checkout — use git pull instead (or update your installed/portable build).',
     });
   }
   try {
-    const { status, release: j } = await fetchLatestGitHubRelease();
-    if (status !== 200 || !j) {
-      return res.status(502).json({ error: `Could not fetch release info (HTTP ${status}).` });
-    }
-    const tag = String(j.tag_name || `v${APP_VERSION}`);
+    const runtime = detectWindowsRuntime();
     const force = Boolean(req.body?.force);
-    if (!force && compareSemver(tag, APP_VERSION) <= 0) {
-      return res.json({ ok: true, alreadyLatest: true, message: `Already running latest release (${tag}).` });
-    }
-    const assets = Array.isArray(j.assets) ? j.assets : [];
-    const winAsset = pickWindowsReleaseAsset(assets);
-    if (!winAsset?.browser_download_url) {
-      return res.status(404).json({ error: `Release ${tag} has no Windows portable ZIP asset.` });
+    const cachedReady = !force ? readReadyUpdate(UPDATES_DIR, APP_VERSION) : null;
+
+    let tag = cachedReady?.tag || '';
+    let winAsset = null;
+    let winPickKind = cachedReady?.assetKind || 'setup-exe';
+    let downloadPath = cachedReady?.filePath || '';
+    let verifiedSha256 = Boolean(cachedReady?.verifiedSha256);
+    let releaseUrl = cachedReady?.releaseUrl || `https://github.com/${GITHUB_REPO}/releases`;
+    let tmpRoot = path.dirname(downloadPath || UPDATES_DIR);
+
+    if (!cachedReady || !fs.existsSync(cachedReady.filePath)) {
+      const { status, release: j } = await fetchLatestGitHubRelease();
+      if (status !== 200 || !j) {
+        return res.status(502).json({ error: `Could not fetch release info (HTTP ${status}).` });
+      }
+      tag = String(j.tag_name || `v${APP_VERSION}`);
+      releaseUrl = j.html_url || releaseUrl;
+      if (!force && compareSemver(tag, APP_VERSION) <= 0) {
+        return res.json({ ok: true, alreadyLatest: true, message: `Already running latest release (${tag}).` });
+      }
+      const assets = Array.isArray(j.assets) ? j.assets : [];
+      const winPick = pickWindowsReleaseAsset(assets, runtime);
+      winAsset = winPick.asset;
+      winPickKind = winPick.kind;
+      if (!winAsset?.browser_download_url) {
+        return res.status(404).json({ error: `Release ${tag} has no Windows install asset. Open the release page to download manually.`, releaseUrl });
+      }
+
+      const isExe = /\.exe$/i.test(String(winAsset.name || ''));
+      downloadPath = path.join(UPDATES_DIR, isExe ? path.basename(String(winAsset.name)) : 'update.zip');
+      tmpRoot = UPDATES_DIR;
+
+      const dl = await downloadFileResumable({
+        url: winAsset.browser_download_url,
+        destPath: downloadPath,
+        expectedSize: Number(winAsset.size) || 0,
+        userAgent: `LyricStage-Updater/${APP_VERSION}`,
+        maxAttempts: 12,
+        onProgress: (p) => {
+          const pct = Math.round((p.progress || 0) * 100);
+          publishPcUpdateState({
+            status: p.status,
+            tag,
+            assetName: winAsset.name,
+            progress: p.progress || 0,
+            bytesDownloaded: p.bytesDownloaded || 0,
+            totalBytes: p.totalBytes || Number(winAsset.size) || 0,
+            label: p.status === 'waiting_network' ? `Network changed — resuming ${tag} (${pct}%)…` : `Downloading ${tag} · ${pct}%`,
+          });
+        },
+      });
+
+      const sumAsset = assets.find((a) => /^SHA256SUMS\.txt$/i.test(a?.name || ''));
+      const chk = await verifyAssetSha256(dl.filePath, sumAsset?.browser_download_url || '', winAsset.name);
+      if (chk.mismatch) {
+        try { fs.unlinkSync(dl.filePath); } catch {}
+        return res.status(502).json({ error: 'SHA-256 verification failed for update - aborted safely.' });
+      }
+      verifiedSha256 = chk.verified;
+      saveReadyUpdate(UPDATES_DIR, {
+        tag,
+        assetName: winAsset.name,
+        assetKind: winPickKind,
+        filePath: dl.filePath,
+        verifiedSha256,
+        releaseUrl,
+      });
     }
 
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lyricstage-upd-'));
-    const zipPath = path.join(tmpRoot, 'update.zip');
-    const stageDir = path.join(tmpRoot, 'stage');
+    const assetName = winAsset?.name || cachedReady?.assetName || path.basename(downloadPath);
+    const isExe = /\.exe$/i.test(String(assetName));
+    const stageDir = path.join(os.tmpdir(), `lyricstage-upd-stage-${Date.now()}`);
     fs.mkdirSync(stageDir, { recursive: true });
 
-    const dlRes = await fetch(winAsset.browser_download_url, {
-      redirect: 'follow',
-      headers: { 'User-Agent': `LyricStage-Updater/${APP_VERSION}` },
-      signal: AbortSignal.timeout(120000),
-    });
-    if (!dlRes.ok) {
-      return res.status(502).json({ error: `Could not download ${winAsset.name} (HTTP ${dlRes.status}).` });
+    if (isExe && winPickKind === 'portable-exe' && runtime === 'portable') {
+      const target = String(process.env.PORTABLE_EXECUTABLE_FILE);
+      const esc3 = (x) => String(x).replace(/'/g, "''");
+      const psPortable = path.join(stageDir, 'apply-portable-update.ps1');
+      fs.writeFileSync(
+        psPortable,
+        [
+          "$ErrorActionPreference = 'SilentlyContinue'",
+          `$targetPid = ${process.pid}`,
+          "for ($i = 0; $i -lt 80; $i++) {",
+          "  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }",
+          "  Start-Sleep -Milliseconds 250",
+          "}",
+          "for ($i = 0; $i -lt 20; $i++) {",
+          `  try { Copy-Item -LiteralPath '${esc3(downloadPath)}' -Destination '${esc3(target)}' -Force -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 500 }`,
+          "}",
+          `Start-Process -FilePath '${esc3(target)}'`,
+          "Start-Sleep -Seconds 3",
+          `Remove-Item -LiteralPath '${esc3(stageDir)}' -Recurse -Force`,
+        ].join('\r\n'),
+        'utf8'
+      );
+      spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', psPortable], {
+        detached: true,
+        stdio: 'ignore',
+      }).unref();
+      res.json({
+        ok: true,
+        restarting: true,
+        latestTag: tag,
+        assetName,
+        verifiedSha256,
+        message: `Updating your portable LyricStage to ${tag} — it will reopen by itself in a few seconds.`,
+      });
+      setTimeout(() => {
+        flushPendingCloudSync().catch(() => {}).finally(() => process.exit(0));
+      }, 1500);
+      return;
     }
-    const zipBuf = Buffer.from(await dlRes.arrayBuffer());
-    if (zipBuf.length < 10000) {
-      return res.status(502).json({ error: 'Downloaded update archive was unexpectedly small.' });
-    }
-    fs.writeFileSync(zipPath, zipBuf);
 
-    // Verify SHA-256 against SHA256SUMS.txt when available on the release
-    const sumAsset = assets.find((a) => /^SHA256SUMS\.txt$/i.test(a?.name || ''));
-    let verifiedSha256 = false;
-    if (sumAsset?.browser_download_url) {
-      const sr = await fetch(sumAsset.browser_download_url, {
-        redirect: 'follow',
-        headers: { 'User-Agent': `LyricStage-Updater/${APP_VERSION}` },
-        signal: AbortSignal.timeout(15000),
-      }).catch(() => null);
-      if (sr?.ok) {
-        const txt = await sr.text();
-        const line = txt
-          .split(/\r?\n/)
-          .find((l) => l.trim().endsWith(` ${winAsset.name}`) || l.trim().endsWith(`*${winAsset.name}`));
-        if (line) {
-          const expected = line.trim().split(/\s+/)[0].toLowerCase();
-          const actual = crypto.createHash('sha256').update(zipBuf).digest('hex').toLowerCase();
-          if (/^[0-9a-f]{64}$/.test(expected) && expected !== actual) {
-            fs.rmSync(tmpRoot, { recursive: true, force: true });
-            return res.status(502).json({ error: 'SHA-256 verification failed for update ZIP — aborted safely.' });
-          }
-          verifiedSha256 = true;
-        }
-      }
+    if (isExe) {
+      const isSetup = /Setup/i.test(String(assetName));
+      const child = spawn(downloadPath, [], { detached: true, stdio: 'ignore', cwd: path.dirname(downloadPath) });
+      child.unref();
+      res.json({
+        ok: true,
+        restarting: isSetup,
+        latestTag: tag,
+        assetName,
+        verifiedSha256,
+        message: isSetup
+          ? `Launching ${tag} installer (your library & settings are preserved). Finish the installer, then reopen LyricStage.`
+          : `Launched ${tag} (${assetName}) — you can close this window.`,
+      });
+      setTimeout(() => {
+        flushPendingCloudSync().catch(() => {}).finally(() => {
+          process.exit(0);
+        });
+      }, 1500);
+      return;
     }
 
-    // Extract ZIP using PowerShell Expand-Archive
+    // Legacy ZIP (portable source layout)
     await execFileAsync(
       'powershell.exe',
       [
         '-NoProfile',
         '-NonInteractive',
         '-Command',
-        `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${stageDir.replace(/'/g, "''")}' -Force`,
+        `Expand-Archive -LiteralPath '${downloadPath.replace(/'/g, "''")}' -DestinationPath '${stageDir.replace(/'/g, "''")}' -Force`,
       ],
       { timeout: 120000 }
     );
 
     if (!fs.existsSync(path.join(stageDir, 'server', 'index.js'))) {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-      return res.status(502).json({ error: 'Update archive is missing server/index.js — aborted safely.' });
+      fs.rmSync(stageDir, { recursive: true, force: true });
+      return res.status(502).json({ error: 'Update archive is missing server/index.js — aborted safely. Download the installer from the release page instead.', releaseUrl });
     }
 
-    const psScript = path.join(tmpRoot, 'apply-update.ps1');
+    const psScript = path.join(stageDir, 'apply-update.ps1');
     const port = Number(process.env.PORT) || DEFAULT_PORT;
-    const esc = (s) => String(s).replace(/'/g, "''");
+    const esc2 = (x) => String(x).replace(/'/g, "''");
     const scriptBody = [
-      `$ErrorActionPreference = 'SilentlyContinue'`,
+      "$ErrorActionPreference = 'SilentlyContinue'",
       `$targetPid = ${process.pid}`,
-      `$stage = '${esc(stageDir)}'`,
-      `$dest = '${esc(ROOT_DIR)}'`,
-      `for ($i = 0; $i -lt 40; $i++) {`,
-      `  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }`,
-      `  Start-Sleep -Milliseconds 250`,
-      `}`,
-      `foreach ($dir in @('server','scripts','extension','cloud','node_modules')) {`,
-      `  $srcD = Join-Path $stage $dir`,
-      `  if (Test-Path $srcD) {`,
-      `    $dstD = Join-Path $dest $dir`,
-      `    New-Item -ItemType Directory -Force -Path $dstD | Out-Null`,
-      `    robocopy $srcD $dstD /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS | Out-Null`,
-      `  }`,
-      `}`,
-      `$srcDist = Join-Path $stage 'client\\dist'`,
-      `if (Test-Path $srcDist) {`,
-      `  $dstDist = Join-Path $dest 'client\\dist'`,
-      `  New-Item -ItemType Directory -Force -Path $dstDist | Out-Null`,
-      `  robocopy $srcDist $dstDist /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS | Out-Null`,
-      `}`,
-      `Get-ChildItem -LiteralPath $stage -File | ForEach-Object {`,
-      `  Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest $_.Name) -Force`,
-      `}`,
+      `$stage = '${esc2(stageDir)}'`,
+      `$dest = '${esc2(ROOT_DIR)}'`,
+      "for ($i = 0; $i -lt 40; $i++) {",
+      "  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }",
+      "  Start-Sleep -Milliseconds 250",
+      "}",
+      "foreach ($dir in @('server','scripts','extension','cloud','node_modules')) {",
+      "  $srcD = Join-Path $stage $dir",
+      "  if (Test-Path $srcD) {",
+      "    $dstD = Join-Path $dest $dir",
+      "    New-Item -ItemType Directory -Force -Path $dstD | Out-Null",
+      "    robocopy $srcD $dstD /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS | Out-Null",
+      "  }",
+      "}",
+      "$srcDist = Join-Path $stage 'client\\dist'",
+      "if (Test-Path $srcDist) {",
+      "  $dstDist = Join-Path $dest 'client\\dist'",
+      "  New-Item -ItemType Directory -Force -Path $dstDist | Out-Null",
+      "  robocopy $srcDist $dstDist /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS | Out-Null",
+      "}",
+      "Get-ChildItem -LiteralPath $stage -File | ForEach-Object {",
+      "  Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest $_.Name) -Force",
+      "}",
       `$env:PORT = '${port}'`,
-      `Start-Process -FilePath '${esc(process.execPath)}' -ArgumentList @((Join-Path $dest 'server\\index.js')) -WorkingDirectory $dest -WindowStyle Hidden`,
-      `Start-Sleep -Seconds 2`,
-      `Remove-Item -LiteralPath '${esc(tmpRoot)}' -Recurse -Force`,
+      `Start-Process -FilePath '${esc2(process.execPath)}' -ArgumentList @((Join-Path $dest 'server\\index.js')) -WorkingDirectory $dest -WindowStyle Hidden`,
+      "Start-Sleep -Seconds 2",
+      `Remove-Item -LiteralPath '${esc2(stageDir)}' -Recurse -Force`,
     ].join('\r\n');
     fs.writeFileSync(psScript, scriptBody, 'utf8');
 
@@ -726,7 +1044,7 @@ app.post('/api/update/install', requireLocalOnly, async (req, res) => {
       ok: true,
       restarting: true,
       latestTag: tag,
-      assetName: winAsset.name,
+      assetName,
       verifiedSha256,
       message: `Installing ${tag} (your data/ folder is preserved). Reloading in a few seconds…`,
     });
@@ -735,7 +1053,7 @@ app.post('/api/update/install', requireLocalOnly, async (req, res) => {
       flushPendingCloudSync().catch(() => {}).finally(() => process.exit(0));
     }, 650);
   } catch (err) {
-    return res.status(500).json({ error: err?.message || 'Could not install update.' });
+    return res.status(500).json({ error: err?.message || 'Could not install update.', releaseUrl: `https://github.com/${GITHUB_REPO}/releases` });
   }
 });
 
@@ -756,6 +1074,10 @@ app.get('/api/remote/stream', (req, res) => {
     clearInterval(keepAlive);
     _sseClients.delete(res);
   });
+});
+
+app.get('/api/remote/state', (_req, res) => {
+  res.json({ ok: true, state: _latestRemoteState });
 });
 
 app.post('/api/remote/state', (req, res) => {
@@ -791,15 +1113,122 @@ app.post('/api/settings/test-key', requireLocalOnly, async (req, res) => {
   res.json(result);
 });
 
-app.post('/api/settings/import-extension-key', requireLocalOnly, (_req, res) => {
-  const result = importKeyFromExtension();
-  if (!result.ok) {
-    return res.status(404).json(result);
+// ---------------------------------------------------------------------------
+// Direct Browser Extension Setup (Windows Chrome / Edge / Brave / Opera / Vivaldi)
+// ---------------------------------------------------------------------------
+
+function resolveExtensionInstallerPaths() {
+  const resourcesPath = process.resourcesPath || '';
+  const scriptCandidates = [
+    resourcesPath ? path.join(resourcesPath, 'scripts', 'install-extension.ps1') : '',
+    path.join(ROOT_DIR, 'desktop', 'install-extension.ps1'),
+  ].filter(Boolean);
+  const scriptPath = scriptCandidates.find((p) => fs.existsSync(p)) || null;
+
+  const sourceCandidates = [
+    resourcesPath ? path.join(resourcesPath, 'extension') : '',
+    path.join(ROOT_DIR, 'extension'),
+  ].filter(Boolean);
+  const sourceDir = sourceCandidates.find((p) => fs.existsSync(path.join(p, 'manifest.json'))) || null;
+
+  return { scriptPath, sourceDir };
+}
+
+async function runExtensionInstallerScript(action = 'Status', { openBrowser = false } = {}) {
+  if (process.platform !== 'win32') {
+    return {
+      ok: false,
+      supported: false,
+      error: 'Automatic browser extension installer is currently Windows-only.',
+    };
   }
-  return res.json({
-    ...result,
-    settings: sanitizeSettingsForClient(readSettings()),
-  });
+  const { scriptPath, sourceDir } = resolveExtensionInstallerPaths();
+  if (!scriptPath) {
+    return {
+      ok: false,
+      supported: false,
+      error: 'Extension installer script was not found in this build.',
+    };
+  }
+
+  // If running from source (dev mode) and dist-extension/ hasn't been packed yet, pack CRX3 first
+  const distCrx = path.join(ROOT_DIR, 'dist-extension', 'lyricstage-extension.crx');
+  const effectiveSource = sourceDir;
+  let stagedDir = null;
+  if (
+    (action === 'Install' || action === 'Update') &&
+    sourceDir === path.join(ROOT_DIR, 'extension')
+  ) {
+    try {
+      const packerPath = path.join(ROOT_DIR, 'scripts', 'pack-extension-crx.mjs');
+      if (fs.existsSync(packerPath) && !fs.existsSync(distCrx)) {
+        const mod = await import(`file:///${packerPath.replace(/\\/g, '/')}`);
+        mod.packExtensionToDir?.();
+      }
+      if (fs.existsSync(distCrx)) {
+        stagedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ls-ext-stage-'));
+        fs.cpSync(sourceDir, stagedDir, { recursive: true });
+        fs.cpSync(path.join(ROOT_DIR, 'dist-extension'), stagedDir, { recursive: true });
+      }
+    } catch {
+      // Fall back to unpacked sourceDir
+    }
+  }
+
+  const args = [
+    '-NoProfile',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-File',
+    scriptPath,
+    '-Action',
+    action,
+    '-Json',
+  ];
+  if (stagedDir || effectiveSource) {
+    args.push('-SourceDir', stagedDir || effectiveSource);
+  }
+  if (openBrowser) {
+    args.push('-OpenBrowser');
+  }
+
+  try {
+    const { stdout } = await execFileAsync('powershell.exe', args, {
+      timeout: 25000,
+      windowsHide: true,
+    });
+    const trimmed = String(stdout || '').trim().split(/\r?\n/).pop() || '{}';
+    const parsed = JSON.parse(trimmed);
+    return { supported: true, ...parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      supported: true,
+      error: err?.message || 'Could not run browser extension installer.',
+    };
+  } finally {
+    if (stagedDir) {
+      try {
+        fs.rmSync(stagedDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+app.get('/api/extension/status', requireLocalOnly, async (_req, res) => {
+  const result = await runExtensionInstallerScript('Status');
+  res.json(result);
+});
+
+app.post('/api/extension/install', requireLocalOnly, async (req, res) => {
+  const openBrowser = req.body?.openBrowser !== false;
+  const result = await runExtensionInstallerScript('Install', { openBrowser });
+  if (!result.ok) {
+    return res.status(400).json(result);
+  }
+  return res.json(result);
 });
 
 // ---------------------------------------------------------------------------
@@ -884,6 +1313,9 @@ app.patch('/api/songs/:id', (req, res) => {
     patch.bpm = null;
   }
   if (typeof body.favorite === 'boolean') patch.favorite = body.favorite;
+  if (Array.isArray(body.pinnedCueIds)) {
+    patch.pinnedCueIds = [...new Set(body.pinnedCueIds.map((x) => Number(x)).filter(Number.isFinite))].slice(0, 40);
+  }
   if (typeof body.syncOffsetMs === 'number' && Number.isFinite(body.syncOffsetMs)) {
     patch.syncOffsetMs = Math.max(-15000, Math.min(15000, Math.round(body.syncOffsetMs)));
   }
@@ -1188,6 +1620,227 @@ app.get('/api/songs/:id/export', (req, res) => {
   return res.send(content);
 });
 
+// ---------------------------------------------------------------------------
+// Optional Local AI Stem Separation (Demucs)
+// ---------------------------------------------------------------------------
+
+app.get('/api/stems/status', (_req, res) => {
+  const status = detectStemEngine();
+  res.json({
+    available: status.available,
+    engine: status.engine,
+    model: status.model,
+    installHint: status.installHint,
+    hasFfmpeg: Boolean(findFfmpegBinary()),
+  });
+});
+
+app.get('/api/songs/:id/stems', (req, res) => {
+  const song = getSong(req.params.id);
+  if (!song) return res.status(404).json({ error: 'Song not found.' });
+  const mediaDir = ensureSongMediaDir(song.id);
+  const cached = resolveCachedStems(song, mediaDir);
+  const job = getStemJob(song.id);
+  res.json({
+    stems: cached
+      ? {
+          engine: cached.engine,
+          model: cached.model,
+          vocalsFile: cached.vocalsFile,
+          instrumentalFile: cached.instrumentalFile,
+          vocalsUrl: mediaUrl(song.id, cached.vocalsFile),
+          instrumentalUrl: mediaUrl(song.id, cached.instrumentalFile),
+          createdAt: cached.createdAt,
+        }
+      : null,
+    job: job
+      ? {
+          songId: job.songId,
+          status: job.status,
+          stage: job.stage,
+          progress: job.progress,
+          message: job.message,
+        }
+      : null,
+  });
+});
+
+app.post('/api/songs/:id/stems/separate', requireLocalOnly, async (req, res) => {
+  const song = getSong(req.params.id);
+  if (!song) return res.status(404).json({ error: 'Song not found.' });
+  const force = Boolean(req.body?.force);
+  const mediaDir = ensureSongMediaDir(song.id);
+
+  if (!force) {
+    const cached = resolveCachedStems(song, mediaDir);
+    if (cached) {
+      return res.json({
+        cached: true,
+        song,
+        stems: song.stems,
+      });
+    }
+  }
+
+  const audioPath = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
+  if (!audioPath || !fs.existsSync(audioPath)) {
+    return res.status(400).json({
+      error: 'This track has no local audio file yet. Attach an MP3/WAV or download YouTube audio first.',
+    });
+  }
+
+  const engine = detectStemEngine();
+  if (!engine.available) {
+    return res.status(400).json({
+      code: 'DEMUCS_NOT_INSTALLED',
+      error: `Local AI stem separator (Demucs) is not installed on this PC. ${engine.installHint}`,
+      installHint: engine.installHint,
+    });
+  }
+
+  const existingJob = getStemJob(song.id);
+  if (existingJob) {
+    return res.status(202).json({
+      started: true,
+      alreadyRunning: true,
+      job: {
+        songId: existingJob.songId,
+        status: existingJob.status,
+        stage: existingJob.stage,
+        progress: existingJob.progress,
+        message: existingJob.message,
+      },
+    });
+  }
+
+  const model = String(req.body?.model || '').trim() || undefined;
+  const onProgress = (evt) => broadcastSse('stems_progress', evt);
+
+  separateSongStems({
+    songId: song.id,
+    audioPath,
+    mediaDir,
+    title: song.title,
+    artist: song.artist,
+    model,
+    onProgress,
+  })
+    .then((result) => {
+      const stems = {
+        ...result,
+        vocalsUrl: mediaUrl(song.id, result.vocalsFile),
+        instrumentalUrl: mediaUrl(song.id, result.instrumentalFile),
+      };
+      const updated = updateSong(song.id, { stems });
+      broadcastSse('stems_ready', { songId: song.id, song: updated, stems });
+    })
+    .catch((err) => {
+      broadcastSse('stems_progress', {
+        songId: song.id,
+        status: 'error',
+        stage: 'error',
+        progress: 0,
+        message: err?.message || 'AI stem separation failed.',
+      });
+    });
+
+  return res.status(202).json({
+    started: true,
+    job: {
+      songId: song.id,
+      status: 'running',
+      stage: 'separating',
+      progress: 5,
+      message: 'Starting Demucs AI vocal/instrumental separation…',
+    },
+  });
+});
+
+app.delete('/api/songs/:id/stems', requireLocalOnly, (req, res) => {
+  const song = getSong(req.params.id);
+  if (!song) return res.status(404).json({ error: 'Song not found.' });
+  const mediaDir = ensureSongMediaDir(song.id);
+  removeSongStemFiles(mediaDir);
+  const updated = updateSong(song.id, { stems: null });
+  res.json({ ok: true, song: updated });
+});
+
+// ---------------------------------------------------------------------------
+// Karaoke Lyric Video Export (9:16 Reels/TikTok, 16:9 YouTube, 1:1 Square MP4)
+// ---------------------------------------------------------------------------
+
+app.get('/api/export-video/status', (_req, res) => {
+  res.json({
+    ffmpegAvailable: Boolean(findFfmpegBinary()),
+    aspects: Object.values(VIDEO_ASPECTS).map(({ id, label, width, height }) => ({
+      id,
+      label,
+      width,
+      height,
+    })),
+  });
+});
+
+app.post('/api/songs/:id/export-video', async (req, res) => {
+  const song = getSong(req.params.id);
+  if (!song) return res.status(404).json({ error: 'Song not found.' });
+
+  const aspect = String(req.body?.aspect || '9:16');
+  const track = String(req.body?.track || 'original');
+  const secondary = String(req.body?.secondary || 'none');
+  const audioSource = String(req.body?.audioSource || 'original');
+  const trimStartSec = Number(req.body?.trimStartSec) || 0;
+  const trimEndSec = req.body?.trimEndSec != null ? Number(req.body.trimEndSec) : null;
+
+  let audioPath = null;
+  if (audioSource === 'instrumental' && song.stems?.instrumentalFile) {
+    audioPath = getMediaFilePath(song.id, song.stems.instrumentalFile);
+  }
+  if (!audioPath || !fs.existsSync(audioPath)) {
+    audioPath = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
+  }
+  if (!audioPath || !fs.existsSync(audioPath)) {
+    return res.status(400).json({
+      error: 'Local audio file is required to export a lyric video. Attach an MP3 or download YouTube audio first.',
+    });
+  }
+
+  let coverPath = song.coverFile ? getMediaFilePath(song.id, song.coverFile) : null;
+  if (coverPath && !fs.existsSync(coverPath)) coverPath = null;
+
+  try {
+    const rendered = await renderSongLyricVideo({
+      song,
+      audioPath,
+      coverPath,
+      aspect,
+      track,
+      secondary,
+      trimStartSec,
+      trimEndSec,
+      onProgress: (evt) => broadcastSse('video_export_progress', { songId: song.id, ...evt }),
+    });
+
+    const aspectTag = rendered.spec.id.replace(':', 'x');
+    const fileName = safeDownloadFilename(`${song.title || 'karaoke'}-${aspectTag}`, 'mp4');
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+
+    const stream = fs.createReadStream(rendered.outputPath);
+    stream.on('close', () => rendered.cleanup());
+    stream.on('error', () => {
+      rendered.cleanup();
+      if (!res.headersSent) res.status(500).end();
+    });
+    res.on('close', () => rendered.cleanup());
+    stream.pipe(res);
+  } catch (err) {
+    res.status(err?.code === 'FFMPEG_NOT_FOUND' ? 400 : 500).json({
+      error: err?.message || 'Could not render lyric video.',
+    });
+  }
+});
+
 app.post('/api/songs/:id/played', (req, res) => {
   const summary = recordSongPlay(req.params.id);
   if (!summary) return res.status(404).json({ error: 'Song not found.' });
@@ -1266,6 +1919,59 @@ app.get('/api/library/backup', (_req, res) => {
   res.send(JSON.stringify(backup, null, 2));
 });
 
+app.get('/api/library/health', (_req, res) => {
+  res.json({ ok: true, ...analyzeLibraryHealth() });
+});
+
+app.post('/api/library/batch-fetch-lyrics', requireLocalOnly, async (req, res) => {
+  const limit = Math.max(1, Math.min(25, Number(req.body?.limit) || 15));
+  const health = analyzeLibraryHealth();
+  const targetIds = health.missingLyricsIds.slice(0, limit);
+  let checked = 0;
+  let matched = 0;
+  let synced = 0;
+  const updatedIds = [];
+
+  for (const id of targetIds) {
+    const song = getSong(id);
+    if (!song) continue;
+    checked++;
+    try {
+      const audioPath = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : '';
+      const result = await resolveLocalTrackLyrics({
+        filePath: audioPath && fs.existsSync(audioPath) ? audioPath : '',
+        title: song.title || '',
+        artist: song.artist || '',
+        durationSec: song.durationSec || 0,
+      });
+      if (!result?.found || (!result.cues?.length && !result.rawLyrics)) continue;
+      const betterArtist =
+        result.artist && (!song.artist || /^local track$|^unknown$/i.test(song.artist))
+          ? result.artist
+          : song.artist;
+      updateSong(song.id, {
+        artist: betterArtist,
+        rawLyrics: result.rawLyrics || song.rawLyrics,
+        cues: result.cues?.length ? result.cues : song.cues,
+        timingSource: result.timingSource || song.timingSource,
+        syncConfidence: result.synced ? 0.92 : song.syncConfidence,
+        durationSec: song.durationSec || result.durationSec || 0,
+      });
+      matched++;
+      if (result.synced) synced++;
+      updatedIds.push(song.id);
+    } catch {
+      // continue to next song
+    }
+  }
+
+  if (updatedIds.length > 0) {
+    broadcastSse('library_changed', { reason: 'batch_lyrics', updated: updatedIds.length, ts: Date.now() });
+    scheduleAutoCloudSync(notifyLibrarySynced);
+  }
+  res.json({ ok: true, checked, matched, synced, updatedIds });
+});
+
 app.post('/api/library/restore', requireLocalOnly, (req, res) => {
   try {
     const summary = importLibraryBackup(req.body);
@@ -1318,6 +2024,76 @@ app.post('/api/songs/import/suno/preview', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Optional auto-translate helper: ONLY runs when enabled in settings (or explicit override)
+// and an API key is configured. Never forces translation when disabled.
+export function resolveAutoTranslateSpec(langCode) {
+  const clean = String(langCode || 'en').trim();
+  const lower = clean.toLowerCase();
+  if (!lower || lower === 'en' || lower === 'english') {
+    return { trackKey: 'english', mode: 'english', targetLang: 'en' };
+  }
+  if (lower === 'phonetic') {
+    return { trackKey: 'phonetic', mode: 'phonetic', targetLang: 'en' };
+  }
+  const code = clean.startsWith('lang:') ? clean.slice(5) : clean;
+  return { trackKey: `lang:${code}`, mode: 'translate', targetLang: code };
+}
+
+async function maybeAutoTranslateSong(songId, { overrideEnabled, overrideLang } = {}) {
+  try {
+    const settings = readSettings();
+    const enabled =
+      overrideEnabled !== undefined ? Boolean(overrideEnabled) : Boolean(settings.autoTranslateOnImport);
+    if (!enabled) return null;
+
+    const apiKey = resolveApiKey();
+    if (!apiKey) return null;
+
+    const song = getSong(songId);
+    if (!song || !Array.isArray(song.cues) || song.cues.length === 0) return song;
+
+    const chosenLang = overrideLang || settings.autoTranslateLang || 'en';
+    const { trackKey, mode, targetLang } = resolveAutoTranslateSpec(chosenLang);
+
+    // Skip if already validly cached (including target-script check)
+    const existingTrack = song.tracks?.[trackKey];
+    if (isTrackCached(song.cues, existingTrack, trackKey)) {
+      return song;
+    }
+
+    const result = await transformLyrics({
+      apiKey,
+      model: settings.model,
+      cues: song.cues,
+      mode,
+      targetLangCode: targetLang,
+      sourceLang: song.sourceLanguage,
+      title: song.title,
+      styleTags: song.styleTags,
+    });
+    if (!result?.map || Object.keys(result.map).length === 0) return song;
+
+    const normalizedMap = normalizeTrackMapForCache(song.cues, result.map);
+    const nextTracks = { ...(song.tracks || {}), [trackKey]: normalizedMap };
+    const patch = { tracks: nextTracks };
+    if (result.detectedLanguage && (!song.sourceLanguage || song.sourceLanguage === 'auto')) {
+      patch.sourceLanguage = result.detectedLanguage;
+    }
+    const updated = updateSong(song.id, patch);
+    broadcastSse('library_changed', {
+      reason: 'auto_translated',
+      songId: song.id,
+      trackKey,
+      ts: Date.now(),
+    });
+    scheduleAutoCloudSync(notifyLibrarySynced);
+    return updated || song;
+  } catch (err) {
+    console.warn('[LyricStage] Auto-translate failed:', err?.message || err);
+    return null;
+  }
+}
+
 // Unified Suno Auto-Download + Direct AI Treat Pipeline + Browser Extension API
 // ---------------------------------------------------------------------------
 
@@ -1522,6 +2298,8 @@ async function runSunoImportPipeline({
       }
       const treated = updateSong(song.id, patch);
       if (treated) song = treated;
+      const autoTr = await maybeAutoTranslateSong(song.id);
+      if (autoTr) song = autoTr;
       emit(
         'ready',
         `“${song.title}” synced (${Math.round((result.confidence || 0.9) * 100)}% match) — ready!`,
@@ -1531,6 +2309,8 @@ async function runSunoImportPipeline({
       scheduleAutoCloudSync(notifyLibrarySynced);
       return song;
     } catch (syncErr) {
+      const autoTr = await maybeAutoTranslateSong(song.id);
+      if (autoTr) song = autoTr;
       emit('ready', `“${song.title}” downloaded (AI sync skipped: ${syncErr?.message || 'error'}).`, {
         songId: song.id,
         song,
@@ -1546,6 +2326,9 @@ async function runSunoImportPipeline({
     } else {
       doTreat().catch(() => {});
     }
+  } else {
+    const autoTr = await maybeAutoTranslateSong(song.id);
+    if (autoTr) song = autoTr;
   }
 
   return { song, reused: Boolean(existing), audioDownloaded: hasSavedAudio, autoSyncing: shouldAutoTreat };
@@ -1708,7 +2491,8 @@ app.post('/api/extension/send', upload.single('audio'), async (req, res) => {
       });
 
       const apiKey = resolveApiKey();
-      const needsAiFallback = Boolean(autoSync && !skipCaptions && cues.length === 0 && apiKey);
+      const captionsAreWeak = isSparseOrNonVocalCaptions(cues, info.durationSec);
+      const needsAiFallback = Boolean(autoSync && !skipCaptions && captionsAreWeak && apiKey);
 
       broadcastSse('import_progress', {
         source: 'extension',
@@ -1733,38 +2517,62 @@ app.post('/api/extension/send', upload.single('audio'), async (req, res) => {
         (async () => {
           try {
             const st = readSettings();
-            const tr = await transcribeYouTubeAudio({
-              apiKey,
-              model: st.model,
-              videoId: song.youtubeId,
-              videoTitle: song.title,
-              durationSec: song.durationSec,
-            });
-            const nextTracks = { ...(song.tracks || {}) };
-            if (Object.keys(tr.englishMap).length > 0) nextTracks.english = tr.englishMap;
-            if (Object.keys(tr.phoneticMap).length > 0) nextTracks.phonetic = tr.phoneticMap;
-            song = updateSong(song.id, {
-              cues: tr.cues,
-              rawLyrics: tr.cues.map((c) => c.text).join('\n'),
-              tracks: nextTracks,
-              sourceLanguage: tr.sourceLanguage,
-              timingSource: 'ai-youtube',
-              syncConfidence: 0.82,
-              syncModel: tr.modelUsed,
-            });
+            const localYtAudio = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
+            if (localYtAudio && fs.existsSync(localYtAudio)) {
+              const syncRes = await syncLyricsWithAudio({
+                apiKey,
+                model: st.model,
+                audioPath: localYtAudio,
+                mimeType: song.audioMime,
+                cues: [],
+                durationSec: song.durationSec,
+                title: song.title,
+                styleTags: song.styleTags,
+                sourceLanguage: song.sourceLanguage,
+              });
+              song = updateSong(song.id, {
+                cues: syncRes.cues,
+                rawLyrics: syncRes.cues.map((c) => c.text).join('\n'),
+                sourceLanguage: syncRes.sourceLanguage && syncRes.sourceLanguage !== 'auto' ? syncRes.sourceLanguage : song.sourceLanguage,
+                timingSource: syncRes.timingSource,
+                syncConfidence: syncRes.confidence,
+                syncModel: syncRes.modelUsed,
+              });
+            } else {
+              const tr = await transcribeYouTubeAudio({
+                apiKey,
+                model: st.model,
+                videoId: song.youtubeId,
+                videoTitle: song.title,
+                durationSec: song.durationSec,
+              });
+              const nextTracks = { ...(song.tracks || {}) };
+              if (Object.keys(tr.englishMap).length > 0) nextTracks.english = tr.englishMap;
+              if (Object.keys(tr.phoneticMap).length > 0) nextTracks.phonetic = tr.phoneticMap;
+              song = updateSong(song.id, {
+                cues: tr.cues,
+                rawLyrics: tr.cues.map((c) => c.text).join('\n'),
+                tracks: nextTracks,
+                sourceLanguage: tr.sourceLanguage,
+                timingSource: 'ai-youtube',
+                syncConfidence: 0.82,
+                syncModel: tr.modelUsed,
+              });
+            }
+            await maybeAutoTranslateSong(song.id).catch(() => null);
             broadcastSse('import_progress', {
               source: 'extension',
               kind: 'youtube',
               stage: 'ready',
-              message: `AI transcribed ${tr.cues.length} lines for “${song.title}”!`,
+              message: `AI transcribed ${song.cues?.length || 0} lines for “${song.title}”!`,
               songId: song.id,
               song,
               ts: Date.now(),
             });
             broadcastSse('library_changed', { reason: 'yt_ai_synced', songId: song.id, ts: Date.now() });
             scheduleAutoCloudSync(notifyLibrarySynced);
-          } catch {
-            // keep song without captions
+          } catch (err) {
+            console.warn('[LyricStage] YouTube background AI transcription failed:', err?.message || err);
           }
         })();
       }
@@ -1965,6 +2773,14 @@ app.post('/api/songs/import/youtube', async (req, res) => {
       if (mr?.musicMirror?.filePath) musicPath = mr.musicMirror.filePath;
     }
 
+    if (Array.isArray(song.cues) && song.cues.length > 0) {
+      const autoTr = await maybeAutoTranslateSong(song.id, {
+        overrideEnabled: req.body?.autoTranslate,
+        overrideLang: req.body?.autoTranslateLang,
+      });
+      if (autoTr) song = autoTr;
+    }
+
     res.json({
       song,
       reused: Boolean(existing),
@@ -2163,13 +2979,42 @@ app.post(
         ? path.basename(audioFile.originalname, path.extname(audioFile.originalname))
         : '';
 
-      const parsed = parseLyricBlock(rawLyrics, {
-        title: req.body?.title?.trim() || defaultTitleFromFile || undefined,
-        artist: req.body?.artist?.trim() || '',
+      // If an audio file was attached without pasted lyrics, automatically check
+      // embedded ID3/FLAC tags and free LRCLIB synced lyrics!
+      let autoLyricsResult = null;
+      if (savedAudio && !rawLyrics) {
+        const audioPath = getMediaFilePath(songId, savedAudio.fileName);
+        autoLyricsResult = await resolveLocalTrackLyrics({
+          filePath: audioPath,
+          title: req.body?.title?.trim() || defaultTitleFromFile,
+          artist: req.body?.artist?.trim() || '',
+          durationSec,
+        }).catch(() => null);
+      }
+
+      const resolvedTitle =
+        req.body?.title?.trim() || autoLyricsResult?.title || defaultTitleFromFile || undefined;
+      const resolvedArtist = req.body?.artist?.trim() || autoLyricsResult?.artist || '';
+      const resolvedRawLyrics = rawLyrics || autoLyricsResult?.rawLyrics || '';
+
+      const parsed = parseLyricBlock(resolvedRawLyrics, {
+        title: resolvedTitle,
+        artist: resolvedArtist,
         styleTags: req.body?.styleTags?.trim() || '',
         bpm: bpmOverride,
-        durationSec,
+        durationSec: durationSec || autoLyricsResult?.durationSec || 0,
       });
+
+      const finalCues =
+        autoLyricsResult?.found && autoLyricsResult.synced && autoLyricsResult.cues?.length > 0
+          ? autoLyricsResult.cues
+          : parsed.cues;
+      const finalTimingSource =
+        autoLyricsResult?.found && autoLyricsResult.synced && autoLyricsResult.cues?.length > 0
+          ? autoLyricsResult.timingSource
+          : parsed.cues.length > 0
+            ? 'bpm'
+            : 'none';
 
       const mood = inferMood({
         title: parsed.title,
@@ -2192,17 +3037,17 @@ app.post(
         coverFile: savedCover?.fileName || '',
         coverUrl: savedCover ? mediaUrl(songId, savedCover.fileName) : '',
         avatarUrl: '',
-        durationSec: parsed.durationSec,
+        durationSec: parsed.durationSec || autoLyricsResult?.durationSec || 0,
         bpm: parsed.bpm,
         styleTags: parsed.styleTags,
         displayTags: parsed.displayTags,
         rawLyrics: parsed.rawLyrics,
         sections: parsed.sections,
-        cues: parsed.cues,
+        cues: finalCues,
         tracks: {},
         sourceLanguage: 'auto',
-        timingSource: parsed.cues.length > 0 ? 'bpm' : 'none',
-        syncConfidence: null,
+        timingSource: finalTimingSource,
+        syncConfidence: autoLyricsResult?.synced ? 0.92 : null,
         syncOffsetMs: 0,
         mood,
         favorite: false,
@@ -2217,7 +3062,14 @@ app.post(
         if (mr?.song) finalSong = mr.song;
       }
 
-      res.json({ song: finalSong });
+      const autoTr = await maybeAutoTranslateSong(finalSong.id, {
+        overrideEnabled:
+          req.body?.autoTranslate !== undefined
+            ? req.body.autoTranslate === true || req.body.autoTranslate === 'true'
+            : undefined,
+        overrideLang: req.body?.autoTranslateLang,
+      });
+      res.json({ song: autoTr || finalSong });
     } catch (err) {
       res.status(400).json({ error: err?.message || 'Failed to save pasted song.' });
     }
@@ -2246,7 +3098,11 @@ app.post('/api/songs/:id/sync', async (req, res) => {
       if (!forceAi) {
         try {
           const info = await inspectYouTubeVideo(song.sourceUrl || song.youtubeId, captionLang);
-          if (info.cues && info.cues.length > 0) {
+          const ytCaptionsUsable =
+            info.cues &&
+            info.cues.length > 0 &&
+            (!apiKey || !isSparseOrNonVocalCaptions(info.cues, info.durationSec || song.durationSec));
+          if (ytCaptionsUsable) {
             const timingSource = info.hasKaraokeBeats
               ? 'yt-karaoke'
               : info.captionTier === 'asr'
@@ -2265,9 +3121,16 @@ app.post('/api/songs/:id/sync', async (req, res) => {
               nextTracks.english = enSelf;
             }
 
+            let finalCues = info.cues;
+            const localYtAudio = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
+            if (timingSource !== 'yt-karaoke' && localYtAudio && fs.existsSync(localYtAudio)) {
+              const ref = await refineCuesWithAudioCadence(finalCues, localYtAudio).catch(() => null);
+              if (ref?.cues) finalCues = ref.cues;
+            }
+
             const updated = updateSong(song.id, {
-              cues: info.cues,
-              rawLyrics: info.cues.map((c) => c.text).join('\n'),
+              cues: finalCues,
+              rawLyrics: finalCues.map((c) => c.text).join('\n'),
               tracks: nextTracks,
               sourceLanguage: info.sourceLanguage,
               captionTier: info.captionTier,
@@ -2348,15 +3211,25 @@ app.post('/api/songs/:id/sync', async (req, res) => {
       });
     }
 
+    const cuesAreWeak = isSparseOrNonVocalCaptions(song.cues, song.durationSec);
+    const inputCues = cuesAreWeak ? [] : (song.cues || []);
+    const hasTrustedLineGuides = Boolean(
+      inputCues.length > 0 &&
+        song.timingSource &&
+        song.timingSource !== 'bpm' &&
+        song.timingSource !== 'none'
+    );
     const result = await syncLyricsWithAudio({
       apiKey,
       model,
       audioPath,
       mimeType: song.audioMime,
-      cues: song.cues || [],
+      cues: inputCues,
       durationSec: song.durationSec,
       title: song.title,
       styleTags: song.styleTags,
+      sourceLanguage: song.sourceLanguage,
+      trustGuideWindows: hasTrustedLineGuides,
     });
 
     const patch = {
@@ -2365,6 +3238,10 @@ app.post('/api/songs/:id/sync', async (req, res) => {
       syncConfidence: result.confidence,
       syncModel: result.modelUsed,
     };
+    if (cuesAreWeak && result.cues.length > 0) {
+      patch.rawLyrics = result.cues.map((c) => c.text).join('\n');
+      patch.tracks = {};
+    }
     if (result.sourceLanguage && result.sourceLanguage !== 'auto') {
       patch.sourceLanguage = result.sourceLanguage;
     }
@@ -2381,6 +3258,7 @@ app.post('/api/songs/:id/sync', async (req, res) => {
         confidence: result.confidence,
         matchedCount: result.matchedCount,
         totalCount: result.totalCount,
+        recoveredGapLines: result.recoveredGapLines || 0,
       },
     });
   } catch (err) {
@@ -2388,6 +3266,81 @@ app.post('/api/songs/:id/sync', async (req, res) => {
       error: err?.message || 'AI vocal sync failed.',
       code: err?.code || 'SYNC_ERROR',
     });
+  }
+});
+
+// Offline Audio Vocal-Cadence Refinement (FFmpeg, zero API cost — persists refined beats for PC & synced Android!)
+app.post('/api/songs/:id/audio-cadence', async (req, res) => {
+  try {
+    const song = getSong(req.params.id);
+    if (!song) return res.status(404).json({ error: 'Song not found.' });
+    const audioPath = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
+    if (!audioPath || !fs.existsSync(audioPath)) {
+      return res.status(400).json({ error: 'Attach or download audio first to analyze vocal cadence.' });
+    }
+    if (!Array.isArray(song.cues) || song.cues.length === 0) {
+      return res.status(400).json({ error: 'This song has no lyric cues yet.' });
+    }
+    const { cues, refinedCount } = await refineCuesWithAudioCadence(song.cues, audioPath, {
+      overwriteExistingBeats: Boolean(req.body?.force),
+    });
+    const updated = updateSong(song.id, { cues });
+    res.json({ ok: true, refinedCount, song: updated });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Audio cadence analysis failed.' });
+  }
+});
+
+app.post('/api/songs/:id/fetch-lyrics', async (req, res) => {
+  try {
+    const song = getSong(req.params.id);
+    if (!song) return res.status(404).json({ error: 'Song not found.' });
+
+    const audioPath = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : '';
+    const titleOverride = String(req.body?.title || '').trim();
+    const artistOverride = String(req.body?.artist || '').trim();
+    const result = await resolveLocalTrackLyrics({
+      filePath: audioPath && fs.existsSync(audioPath) ? audioPath : '',
+      title: titleOverride || song.title,
+      artist: artistOverride || song.artist,
+      durationSec: song.durationSec || 0,
+    });
+
+    if (!result || !result.found || (!result.cues?.length && !result.rawLyrics)) {
+      return res.status(404).json({
+        error: 'No embedded ID3 lyrics or LRCLIB match found for this track.',
+      });
+    }
+
+    const patch = {
+      rawLyrics: result.rawLyrics,
+      cues: result.cues,
+      timingSource: result.timingSource,
+      syncConfidence: result.synced ? 0.92 : null,
+      tracks: {},
+    };
+    if (result.durationSec > 0 && !(song.durationSec > 0)) {
+      patch.durationSec = result.durationSec;
+    }
+    if (
+      result.artist &&
+      (!song.artist || /^(local track|custom track|unknown)$/i.test(song.artist.trim()))
+    ) {
+      patch.artist = result.artist;
+    }
+
+    let updated = updateSong(song.id, patch);
+    const autoTr = await maybeAutoTranslateSong(updated.id).catch(() => null);
+    if (autoTr) updated = autoTr;
+
+    res.json({
+      ok: true,
+      source: result.source,
+      synced: result.synced,
+      song: updated,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Failed to fetch lyrics.' });
   }
 });
 
@@ -2406,7 +3359,7 @@ app.post('/api/songs/:id/transform', async (req, res) => {
       mode === 'phonetic' ? 'phonetic' : mode === 'english' ? 'english' : `lang:${targetLangCode}`;
 
     const existingTrack = song.tracks?.[trackKey];
-    if (!force && isTrackCached(song.cues, existingTrack)) {
+    if (!force && isTrackCached(song.cues, existingTrack, trackKey)) {
       res.locals.skipAutoSync = true;
       return res.json({ song, trackKey, fromCache: true });
     }
@@ -2764,6 +3717,92 @@ app.post('/api/sync/songs/:id/cover', requireSyncAuth, upload.single('cover'), (
   }
 });
 
+// On-demand audio proxy for paired Android devices: if a song is already cached on PC
+// stream it immediately; otherwise download via PC's yt-dlp / Suno extractor and stream back.
+app.post('/api/sync/fetch-audio', requireSyncAuth, async (req, res) => {
+  let tmpDir = null;
+  try {
+    const body = req.body || {};
+    const songId = String(body.songId || '').trim();
+    const source = String(body.source || '').trim().toLowerCase();
+    const youtubeId = String(body.youtubeId || '').trim();
+    const rawUrl = String(body.url || '').trim();
+
+    // 1) Serve already-cached PC audio for this song (or matching externalId)
+    let existing = songId ? getSong(songId) : null;
+    if (!existing && source === 'youtube' && youtubeId) {
+      existing = findSongByExternalId('youtube', youtubeId);
+    } else if (!existing && source === 'suno' && rawUrl) {
+      const m = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.exec(rawUrl);
+      if (m) existing = findSongByExternalId('suno', m[0].toLowerCase());
+    }
+    if (existing?.audioFile) {
+      const fullPath = getMediaFilePath(existing.id, existing.audioFile);
+      if (fullPath && fs.existsSync(fullPath) && fs.statSync(fullPath).size >= 4096) {
+        const ext = path.extname(fullPath).toLowerCase() || '.mp3';
+        res.setHeader('X-LyricStage-Ext', ext);
+        res.setHeader('Content-Type', existing.audioMime || (ext === '.m4a' ? 'audio/mp4' : 'audio/mpeg'));
+        return res.sendFile(fullPath);
+      }
+    }
+
+    const targetDir = existing
+      ? ensureSongMediaDir(existing.id)
+      : (tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ls-fetch-audio-')));
+
+    let downloaded = null;
+    if (source === 'youtube' || youtubeId || isYouTubeUrl(rawUrl)) {
+      const vid = youtubeId || extractYouTubeId(rawUrl);
+      if (!vid) return res.status(400).json({ error: 'Missing valid YouTube video ID.' });
+      downloaded = await downloadYouTubeAudio(vid, targetDir, { preferMp3: true });
+      if (existing && downloaded?.fileName) {
+        updateSong(existing.id, {
+          audioFile: downloaded.fileName,
+          audioMime: downloaded.mimeType || 'audio/mpeg',
+          audioUrl: mediaUrl(existing.id, downloaded.fileName),
+          audioSource: 'yt-dlp',
+        });
+      }
+    } else if (source === 'suno' || isSunoUrl(rawUrl)) {
+      if (!isSunoUrl(rawUrl)) return res.status(400).json({ error: 'Missing valid Suno link.' });
+      const extracted = await fetchSunoSong(rawUrl);
+      const assets = await downloadSunoAssets(extracted, targetDir);
+      if (assets?.audio?.filePath) {
+        downloaded = assets.audio;
+        if (existing && downloaded.fileName) {
+          updateSong(existing.id, {
+            audioFile: downloaded.fileName,
+            audioMime: downloaded.mimeType || 'audio/mpeg',
+            audioUrl: mediaUrl(existing.id, downloaded.fileName),
+            audioSource: 'suno-cdn',
+            audioProtected: false,
+          });
+        }
+      }
+    } else {
+      return res.status(400).json({ error: 'Unsupported audio fetch source.' });
+    }
+
+    if (!downloaded?.filePath || !fs.existsSync(downloaded.filePath)) {
+      return res.status(404).json({ error: 'PC could not download audio for this track.' });
+    }
+
+    const ext = path.extname(downloaded.filePath).toLowerCase() || '.mp3';
+    res.setHeader('X-LyricStage-Ext', ext);
+    res.setHeader('Content-Type', downloaded.mimeType || (ext === '.m4a' ? 'audio/mp4' : 'audio/mpeg'));
+    res.sendFile(downloaded.filePath, () => {
+      if (tmpDir) {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+      }
+    });
+  } catch (err) {
+    if (tmpDir) {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+    res.status(502).json({ error: err?.message || 'PC audio fetch failed.' });
+  }
+});
+
 // Private GitHub Cloud Sync admin routes (always enforces repo.private === true; JSON only, zero MP3s!)
 app.post('/api/sync/cloud/setup', requireLocalOnly, async (req, res) => {
   try {
@@ -2982,10 +4021,11 @@ app.get('/api/auth/status', requireLocalOnly, async (req, res) => {
   const songsCount = listSongs().length;
   const signedIn = Boolean(hasCloudDb || st.accountEmail);
   const needsLogin = !signedIn && songsCount === 0;
-  const serverUrl = resolveServerUrl(req.query.serverUrl || st.cloudDbUrl);
+  const serverUrl = resolveServerUrl(req.query.serverUrl || st.cloudDbUrl || DEFAULT_CLOUD_DB_URL);
 
   let serverConfig = null;
-  if (String(req.query.probe || '') === '1' || needsLogin) {
+  const canProbe = Boolean(serverUrl) && !/example.com|your-server/i.test(serverUrl);
+  if (canProbe && (String(req.query.probe || '') === '1' || needsLogin)) {
     serverConfig = await fetchServerAuthConfig(serverUrl).catch((err) => ({
       ok: false,
       serverUrl,
@@ -3016,6 +4056,9 @@ app.get('/api/auth/status', requireLocalOnly, async (req, res) => {
 app.post('/api/auth/google/start', requireLocalOnly, async (req, res) => {
   try {
     const serverUrl = req.body?.serverUrl || readSettings().cloudDbUrl || DEFAULT_CLOUD_DB_URL;
+    if (!serverUrl || /example\.com|your-server/i.test(serverUrl)) {
+      return res.status(400).json({ ok: false, code: 'NO_SERVER', error: 'No cloud server configured. Use the app offline, or set a Cloud Server URL in Settings/Sign in.' });
+    }
     const emailHint = req.body?.email || DEFAULT_OWNER_EMAIL;
     const started = await createGoogleAuthStart({
       serverUrl,
@@ -3186,6 +4229,47 @@ export function startServer(port = DEFAULT_PORT, options = {}) {
       { hydrateYouTubeAudio: true, preferMp3: true }
     ).catch(() => {});
   }, 5000);
+
+  // Auto-detect & resumably download Windows updates in the background (packaged/portable builds)
+  if (process.platform === 'win32' && !fs.existsSync(path.join(ROOT_DIR, '.git'))) {
+    const existingReady = readReadyUpdate(UPDATES_DIR, APP_VERSION);
+    if (existingReady) {
+      setTimeout(() => {
+        try {
+          globalThis.__lyricstageOnUpdateReady?.(existingReady);
+        } catch {
+          // ignore
+        }
+      }, 2500);
+    } else {
+      setTimeout(async () => {
+        try {
+          const { status, release: j } = await fetchLatestGitHubRelease();
+          if (status !== 200 || !j) return;
+          const tag = String(j.tag_name || `v${APP_VERSION}`);
+          if (compareSemver(tag, APP_VERSION) <= 0) return;
+          const assets = Array.isArray(j.assets) ? j.assets : [];
+          const winPick = pickWindowsReleaseAsset(assets, detectWindowsRuntime());
+          const winAsset = winPick.asset;
+          if (!winAsset?.browser_download_url) return;
+          const sumAsset = assets.find((a) => /^SHA256SUMS\.txt$/i.test(a?.name || '')) || null;
+          startBackgroundPcUpdateDownload({
+            hasUpdate: true,
+            canSelfInstall: true,
+            latestTag: tag,
+            downloadUrl: winAsset.browser_download_url,
+            assetName: winAsset.name || '',
+            assetKind: winPick.kind,
+            assetSizeBytes: Number(winAsset.size) || 0,
+            checksumUrl: sumAsset?.browser_download_url || '',
+            releaseUrl: j.html_url || `https://github.com/${GITHUB_REPO}/releases`,
+          });
+        } catch {
+          // silent offline boot
+        }
+      }, 10000);
+    }
+  }
 
   if (lanEnabled) {
     startUdpDiscoveryResponder(_activeListenPort);

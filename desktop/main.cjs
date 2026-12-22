@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, shell, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, Menu, Tray, nativeImage, shell, ipcMain, dialog, Notification } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -8,8 +8,12 @@ const APP_URL = `http://127.0.0.1:${APP_PORT}`;
 const ROOT_DIR = path.resolve(__dirname, '..');
 
 let mainWindow = null;
+let tray = null;
 let serverHandle = null;
 let isQuitting = false;
+let allowWindowCloseQuit = false;
+let readyUpdateMeta = null;
+let lowEndModeActive = false;
 
 // Ensure single desktop instance
 const gotLock = app.requestSingleInstanceLock();
@@ -105,9 +109,57 @@ async function ensureEmbeddedServer() {
     process.env.FFMPEG_PATH = bundledFfmpeg;
   }
 
+  // Make bundled/shimmed tools discoverable for the embedded server (YouTube import etc.)
+  try {
+    const extra = [];
+    const binDir = path.join(path.dirname(process.execPath), 'bin');
+    if (fs.existsSync(binDir)) extra.push(binDir);
+    const resDirBin = path.join(process.resourcesPath || '', 'bin');
+    if (process.resourcesPath && fs.existsSync(resDirBin)) extra.push(resDirBin);
+    // The installer puts yt-dlp here (survives upgrades, unlike $INSTDIR\bin).
+    const userToolBin = path.join(process.env.LOCALAPPDATA || '', 'LyricStage', 'bin');
+    if (process.env.LOCALAPPDATA && fs.existsSync(userToolBin)) extra.push(userToolBin);
+    const wingetLinks = path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links');
+    if (fs.existsSync(wingetLinks)) extra.push(wingetLinks);
+    const pyScripts = path.join(process.env.APPDATA || '', 'Python');
+    if (fs.existsSync(pyScripts)) {
+      for (const ent of fs.readdirSync(pyScripts)) {
+        const sdir = path.join(pyScripts, ent, 'Scripts');
+        if (fs.existsSync(sdir)) extra.push(sdir);
+      }
+    }
+    if (extra.length) {
+      const cur = process.env.PATH || '';
+      const add = extra.filter((p) => !cur.toLowerCase().includes(p.toLowerCase()));
+      if (add.length) process.env.PATH = add.join(path.delimiter) + path.delimiter + cur;
+    }
+  } catch {}
+
   // Bring desktop window to front as soon as Google OAuth callback finishes in system browser
   globalThis.__lyricstageOnAuthComplete = () => {
     setTimeout(() => focusMainWindow(), 250);
+  };
+
+  // Show native desktop notification & add "Install Update" to System Tray when ready
+  globalThis.__lyricstageOnUpdateReady = (meta) => {
+    if (!meta?.tag) return;
+    const isNew = readyUpdateMeta?.tag !== meta.tag;
+    readyUpdateMeta = meta;
+    refreshTrayMenu();
+    if (isNew && Notification && Notification.isSupported()) {
+      try {
+        const n = new Notification({
+          title: `Install Update — LyricStage ${meta.tag}`,
+          body: 'Update downloaded & verified in background. Click here to install now.',
+        });
+        n.on('click', () => {
+          triggerInstallFromDesktop();
+        });
+        n.show();
+      } catch {
+        // ignore notification errors
+      }
+    }
   };
 
   if (await isServerHealthy()) {
@@ -173,8 +225,14 @@ function createMainWindow() {
     mainWindow.show();
   });
 
-  mainWindow.on('close', () => {
+  mainWindow.on('close', (event) => {
     saveWindowState(mainWindow);
+    // Keep playing in the background via the System Tray when the user clicks X.
+    // Right-click Tray -> Quit LyricStage (or Ctrl+Q) exits completely.
+    if (tray && !allowWindowCloseQuit && !isQuitting && process.platform === 'win32') {
+      event.preventDefault();
+      mainWindow.hide();
+    }
   });
 
   mainWindow.on('closed', () => {
@@ -203,6 +261,142 @@ ipcMain.handle('desktop:open-data-dir', () => {
   return shell.openPath(resolveDataDir());
 });
 
+ipcMain.handle('desktop:set-low-end-mode', (_ev, enabled) => {
+  lowEndModeActive = Boolean(enabled);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.setBackgroundThrottling(lowEndModeActive);
+      mainWindow.setMinimumSize(lowEndModeActive ? 640 : 960, lowEndModeActive ? 440 : 620);
+    } catch {
+      // ignore
+    }
+  }
+  refreshTrayMenu();
+  return { ok: true, lowEndMode: lowEndModeActive };
+});
+
+function sendDeckCommand(command) {
+  fetch(`${APP_URL}/api/remote/command`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ command }),
+  }).catch(() => {});
+}
+
+function triggerInstallFromDesktop() {
+  allowWindowCloseQuit = true;
+  fetch(`${APP_URL}/api/update/install`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force: false }),
+  }).catch(() => {
+    focusMainWindow();
+  });
+}
+
+function refreshTrayMenu() {
+  if (!tray) return;
+  const items = [];
+  if (readyUpdateMeta?.tag) {
+    items.push({
+      label: `Install Update ${readyUpdateMeta.tag} (Ready)`,
+      click: () => triggerInstallFromDesktop(),
+    });
+    items.push({ type: 'separator' });
+  }
+  items.push(
+    {
+      label: 'Show / Focus LyricStage',
+      click: () => focusMainWindow(),
+    },
+    { type: 'separator' },
+    {
+      label: 'Play / Pause',
+      click: () => sendDeckCommand('togglePlay'),
+    },
+    {
+      label: 'Previous Track',
+      click: () => sendDeckCommand('prev'),
+    },
+    {
+      label: 'Next Track',
+      click: () => sendDeckCommand('next'),
+    },
+    { type: 'separator' },
+    {
+      label: lowEndModeActive ? 'Low-End PC Mode: ON (Ultra-Light)' : 'Low-End PC Mode: OFF',
+      click: () => {
+        const next = !lowEndModeActive;
+        lowEndModeActive = next;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          try {
+            mainWindow.webContents.setBackgroundThrottling(next);
+            mainWindow.setMinimumSize(next ? 640 : 960, next ? 440 : 620);
+          } catch {}
+        }
+        fetch(`${APP_URL}/api/settings`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lowEndMode: next }),
+        })
+          .then(() => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.executeJavaScript(
+                `window.dispatchEvent(new CustomEvent('lyricstage:low-end-mode', { detail: ${JSON.stringify(next)} }));`
+              ).catch(() => {});
+            }
+          })
+          .catch(() => {});
+        refreshTrayMenu();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Open Party / TV Cast Stage',
+      click: () => shell.openExternal(`${APP_URL}/tv`),
+    },
+    {
+      label: 'Open Data Folder',
+      click: () => shell.openPath(resolveDataDir()),
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit LyricStage',
+      click: () => {
+        allowWindowCloseQuit = true;
+        app.quit();
+      },
+    }
+  );
+  tray.setContextMenu(Menu.buildFromTemplate(items));
+}
+
+function createSystemTray() {
+  if (tray) return;
+  try {
+    const icoPath = path.join(__dirname, 'assets', 'icon.ico');
+    const pngPath = path.join(__dirname, 'assets', 'icon.png');
+    const chosen = fs.existsSync(icoPath) ? icoPath : fs.existsSync(pngPath) ? pngPath : '';
+    if (!chosen) return;
+    let img = nativeImage.createFromPath(chosen);
+    if (process.platform === 'win32' && !img.isEmpty()) {
+      img = img.resize({ width: 16, height: 16 });
+    }
+    tray = new Tray(img);
+    tray.setToolTip('LyricStage — Karaoke & Lyric Studio');
+    refreshTrayMenu();
+    tray.on('click', () => {
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()) {
+        mainWindow.focus();
+      } else {
+        focusMainWindow();
+      }
+    });
+  } catch {
+    // Tray is optional on headless environments
+  }
+}
+
 app.whenReady().then(async () => {
   // Clean minimal menu (keeps Ctrl+R, F11, DevTools shortcut, Quit)
   const template = [
@@ -216,6 +410,16 @@ app.whenReady().then(async () => {
         {
           label: 'Open Data Folder',
           click: () => shell.openPath(resolveDataDir()),
+        },
+        {
+          label: 'Install Browser Extension (Chrome / Edge / Brave)',
+          click: () => {
+            fetch(`${APP_URL}/api/extension/install`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ openBrowser: true }),
+            }).catch(() => {});
+          },
         },
         { type: 'separator' },
         { role: 'quit' },
@@ -249,6 +453,7 @@ app.whenReady().then(async () => {
   try {
     await ensureEmbeddedServer();
     createMainWindow();
+    createSystemTray();
   } catch (err) {
     dialog.showErrorBox(
       'LyricStage Startup Error',
@@ -267,6 +472,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', async (event) => {
+  allowWindowCloseQuit = true;
   if (isQuitting) return;
   if (serverHandle && typeof serverHandle.gracefulShutdown === 'function') {
     event.preventDefault();
@@ -281,6 +487,13 @@ app.on('before-quit', async (event) => {
     }
     app.exit(0);
   }
+});
+
+app.on('will-quit', () => {
+  try {
+    tray?.destroy();
+    tray = null;
+  } catch {}
 });
 
 app.on('window-all-closed', () => {

@@ -1,13 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Bookmark,
   Check,
+  Copy,
   Download,
   ExternalLink,
+  Image as ImageIcon,
   Music2,
   Pencil,
   Play,
+  Repeat,
   RotateCcw,
+  Search,
   Sparkles,
   Upload,
   Wand2,
@@ -15,7 +20,7 @@ import {
 } from 'lucide-react';
 import KaraokeLine from './KaraokeLine.jsx';
 import VisualizerCanvas from './VisualizerCanvas.jsx';
-import { formatTime, resolveTrackText } from '../lib/karaoke.js';
+import { computeSongPace, formatTime, resolveTrackText } from '../lib/karaoke.js';
 
 function TimingBadge({ timingSource, syncConfidence }) {
   if (timingSource === 'ai-word') {
@@ -33,6 +38,12 @@ function TimingBadge({ timingSource, syncConfidence }) {
   }
   if (timingSource === 'yt-asr') {
     return <span className="meta-pill meta-pill-warn">YT Auto CC</span>;
+  }
+  if (timingSource === 'lrclib') {
+    return <span className="meta-pill meta-pill-good">LRCLIB Synced</span>;
+  }
+  if (timingSource === 'id3-synced') {
+    return <span className="meta-pill meta-pill-good">ID3 Synced</span>;
   }
   if (timingSource === 'manual') {
     return <span className="meta-pill meta-pill-good">Tap Synced</span>;
@@ -93,6 +104,7 @@ export default function KaraokeStage({
   isPlaying,
   isViewingPlaying = true,
   hasAudio,
+  audioCadenceMap = null,
   metricsRef,
   videoSlotRef = null,
   ytOverlayHost = null,
@@ -101,6 +113,7 @@ export default function KaraokeStage({
   onPlayThisSong = null,
   onSeekMs,
   onRunAiSync,
+  onFetchLyrics = null,
   onDownloadYtAudio = null,
   onSaveMp3 = null,
   onAttachAudio,
@@ -112,14 +125,44 @@ export default function KaraokeStage({
   onTapCancel,
   onBackdropChange,
   onFontScaleChange,
+  onLoopSection = null,
+  onTogglePinCue = null,
+  onCopyLyric = null,
+  onOpenPosterWithPinned = null,
+  lowEndMode = false,
 }) {
   const listRef = useRef(null);
   const lineRefs = useRef(new Map());
   const userScrollLockUntil = useRef(0);
   const lastScrolledIdx = useRef(-99);
   const [hoverScroll, setHoverScroll] = useState(false);
+  const [lyricFilterOpen, setLyricFilterOpen] = useState(false);
+  const [lyricFilter, setLyricFilter] = useState('');
 
   const cues = song?.cues || [];
+  const songPace = useMemo(() => computeSongPace(cues, song?.bpm), [cues, song?.bpm]);
+  const pinnedSet = useMemo(() => new Set(song?.pinnedCueIds || []), [song?.pinnedCueIds]);
+  const sectionJumpList = useMemo(() => {
+    const groups = [];
+    for (let i = 0; i < cues.length; i++) {
+      const c = cues[i];
+      if (!c.section) continue;
+      const last = groups[groups.length - 1];
+      if (!last || last.label !== c.section) {
+        groups.push({
+          label: c.section,
+          startMs: c.startMs,
+          endMs: c.endMs,
+          firstIdx: i,
+          lastIdx: i,
+        });
+      } else {
+        last.endMs = Math.max(last.endMs, c.endMs);
+        last.lastIdx = i;
+      }
+    }
+    return groups;
+  }, [cues]);
   const activeCue = activeIdx >= 0 ? cues[activeIdx] : null;
   const nextCue = nextIdx >= 0 ? cues[nextIdx] : null;
   const lyricMotion = mood?.stage?.lyricMotion || 'silk';
@@ -171,14 +214,16 @@ export default function KaraokeStage({
 
     container.scrollTo({
       top: Math.max(0, desiredTop),
-      behavior: 'smooth',
+      behavior: lowEndMode ? 'auto' : 'smooth',
     });
-  }, [targetScrollIdx, viewMode, tapSync.active]);
+  }, [targetScrollIdx, viewMode, tapSync.active, lowEndMode]);
 
-  // Reset scroll index on song change
+  // Reset scroll index & inline lyric search on song change
   useEffect(() => {
     lastScrolledIdx.current = -99;
     userScrollLockUntil.current = 0;
+    setLyricFilter('');
+    setLyricFilterOpen(false);
     if (listRef.current) {
       listRef.current.scrollTo({ top: 0, behavior: 'auto' });
     }
@@ -191,7 +236,7 @@ export default function KaraokeStage({
   const isYouTubeSource = song?.source === 'youtube' && Boolean(song?.youtubeId);
   // YouTube tracks now run in pure audio-only + cover-photo mode (no embedded video iframe)
   const isYouTube = false;
-  const isVinyl = Boolean(mood?.stage?.vinylSheen);
+  const isVinyl = !lowEndMode && Boolean(mood?.stage?.vinylSheen);
   const artShape = mood?.stage?.artShape || 'rounded';
   const coverSrc =
     song?.coverUrl || (song?.youtubeId ? `https://i.ytimg.com/vi/${song.youtubeId}/hqdefault.jpg` : '');
@@ -231,6 +276,9 @@ export default function KaraokeStage({
               text={primaryTextFor(activeCue)}
               isOriginal={primaryTrack === 'original'}
               langCode={primaryTrack.startsWith('lang:') ? primaryTrack.slice(5) : song.sourceLanguage}
+              nextCueStartMs={activeIdx >= 0 && activeIdx + 1 < cues.length ? cues[activeIdx + 1].startMs : null}
+              songPace={songPace}
+              audioCadence={audioCadenceMap?.get(activeCue.id) || null}
               status="active"
               nowMs={nowMs}
               lyricMotion={lyricMotion}
@@ -351,6 +399,7 @@ export default function KaraokeStage({
               metricsRef={metricsRef}
               height={isSubtitleMode ? 44 : 40}
               className="track-visualizer"
+              disabled={lowEndMode}
             />
 
             {!isSubtitleMode && (
@@ -426,18 +475,6 @@ export default function KaraokeStage({
                     </button>
                   </>
                 )}
-                {hasAudio && onSaveMp3 && (
-                  <button
-                    type="button"
-                    className="btn-ghost btn-sm"
-                    onClick={onSaveMp3}
-                    disabled={busyAction === 'save-mp3'}
-                    title="Convert & save MP3 into Music/LyricStage and download file"
-                  >
-                    <Download size={13} />
-                    {busyAction === 'save-mp3' ? 'Saving MP3…' : 'Download MP3'}
-                  </button>
-                )}
                 <button type="button" className="btn-ghost btn-sm" onClick={onOpenEdit}>
                   <Pencil size={13} />
                   Edit Track
@@ -460,6 +497,9 @@ export default function KaraokeStage({
                   text={primaryTextFor(activeCue)}
                   isOriginal={primaryTrack === 'original'}
                   langCode={primaryTrack.startsWith('lang:') ? primaryTrack.slice(5) : song.sourceLanguage}
+                  nextCueStartMs={activeIdx >= 0 && activeIdx + 1 < cues.length ? cues[activeIdx + 1].startMs : null}
+                  songPace={songPace}
+                  audioCadence={audioCadenceMap?.get(activeCue.id) || null}
                   status="active"
                   nowMs={nowMs}
                   lyricMotion={lyricMotion}
@@ -533,7 +573,7 @@ export default function KaraokeStage({
                     disabled={Boolean(busyAction)}
                   >
                     <Wand2 size={12} />
-                    {busyAction === 'sync' ? 'Syncing…' : isYouTube ? 'Subtitles / AI' : 'AI Sync'}
+                    {busyAction === 'sync' ? 'Syncing…' : isYouTubeSource ? 'Subtitles / AI' : 'AI Sync'}
                   </button>
                 )}
           </div>
@@ -571,7 +611,110 @@ export default function KaraokeStage({
             {primaryTrack === 'phonetic' && (
               <span className="track-mode-hint">Read in English to sound like the vocals</span>
             )}
+
+            <div className="lyrics-top-tools">
+              {pinnedSet.size > 0 && onOpenPosterWithPinned && (
+                <button
+                  type="button"
+                  className="chip-mini active"
+                  onClick={() => onOpenPosterWithPinned([...pinnedSet])}
+                  title="Open Quote Poster Studio with your pinned favorite lines"
+                >
+                  <ImageIcon size={11} />
+                  <span>{pinnedSet.size} pinned · Poster</span>
+                </button>
+              )}
+              {cues.length > 0 && (
+                <button
+                  type="button"
+                  className={`icon-btn ${lyricFilterOpen ? 'is-active' : ''}`}
+                  onClick={() => {
+                    setLyricFilterOpen((v) => {
+                      if (v) setLyricFilter('');
+                      return !v;
+                    });
+                  }}
+                  title="Search lyrics in this song"
+                >
+                  <Search size={13} />
+                </button>
+              )}
+            </div>
           </div>
+
+          {/* Section Jump & Chorus Loop Bar */}
+          {sectionJumpList.length > 1 && !tapSync.active && (
+            <div className="section-jump-bar" aria-label="Jump to song section">
+              {sectionJumpList.map((sec, i) => {
+                const isCur = activeIdx >= sec.firstIdx && activeIdx <= sec.lastIdx;
+                return (
+                  <button
+                    key={`${sec.label}-${i}`}
+                    type="button"
+                    className={`section-jump-pill ${isCur ? 'is-active' : ''}`}
+                    title="Click to jump · Shift+Click to loop this entire section"
+                    onClick={(e) => {
+                      if (e.shiftKey && onLoopSection) {
+                        onLoopSection(sec.startMs / 1000, sec.endMs / 1000, sec.label);
+                      } else {
+                        onSeekMs(sec.startMs);
+                      }
+                    }}
+                  >
+                    <span>{sec.label}</span>
+                    {onLoopSection && (
+                      <span
+                        role="button"
+                        tabIndex={-1}
+                        className="section-loop-btn"
+                        title={`Practice loop ${sec.label}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onLoopSection(sec.startMs / 1000, sec.endMs / 1000, sec.label);
+                        }}
+                      >
+                        <Repeat size={10} />
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Inline Lyric Filter / Quick Jump */}
+          {lyricFilterOpen && cues.length > 0 && (
+            <div className="lyric-inline-search">
+              <Search size={13} />
+              <input
+                type="text"
+                value={lyricFilter}
+                onChange={(e) => setLyricFilter(e.target.value)}
+                placeholder="Jump to a lyric phrase in this song…"
+                autoFocus
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setLyricFilter('');
+                    setLyricFilterOpen(false);
+                  }
+                  if (e.key === 'Enter' && lyricFilter.trim()) {
+                    const q = lyricFilter.trim().toLowerCase();
+                    const hit = cues.find(
+                      (c) =>
+                        primaryTextFor(c).toLowerCase().includes(q) ||
+                        secondaryTextFor(c).toLowerCase().includes(q)
+                    );
+                    if (hit) onSeekMs(hit.startMs);
+                  }
+                }}
+              />
+              {lyricFilter && (
+                <button type="button" className="clear-x" onClick={() => setLyricFilter('')}>
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Tap-to-Sync Interactive Strip */}
           {tapSync.active && (
@@ -624,26 +767,39 @@ export default function KaraokeStage({
                 <div className="empty-orb">♪</div>
                 <h3>No timed lyrics yet</h3>
                 <p>
-                  {isYouTube
-                    ? 'Fetch this video’s YouTube subtitles first — Gemini audio scan only runs if no subtitles exist.'
+                  {isYouTubeSource
+                    ? 'Fetch synced lyrics for free via LRCLIB, check YouTube subtitles, or transcribe vocals with Gemini AI.'
                     : hasAudio
-                      ? 'Let Gemini transcribe this track with word-level timestamps, or paste your own lyric block.'
+                      ? 'Fetch free synced lyrics via LRCLIB, let Gemini transcribe vocals with word-level timing, or paste lyrics.'
                       : 'Paste a lyric block or attach an audio file to start singing.'}
                 </p>
                 <div className="empty-actions">
-                  {(hasAudio || isYouTube) && (
+                  {onFetchLyrics && (
                     <button
                       type="button"
                       className="btn-accent"
+                      onClick={onFetchLyrics}
+                      disabled={Boolean(busyAction)}
+                    >
+                      <Sparkles size={15} />
+                      {busyAction === 'fetch-lyrics'
+                        ? 'Searching LRCLIB…'
+                        : 'Fetch Synced Lyrics (Free)'}
+                    </button>
+                  )}
+                  {(hasAudio || isYouTubeSource) && (
+                    <button
+                      type="button"
+                      className={onFetchLyrics ? 'btn-ghost' : 'btn-accent'}
                       onClick={onRunAiSync}
                       disabled={Boolean(busyAction)}
                     >
                       <Wand2 size={16} />
                       {busyAction === 'sync'
-                        ? isYouTube
+                        ? isYouTubeSource
                           ? 'Fetching subtitles…'
                           : 'Listening to vocals…'
-                        : isYouTube
+                        : isYouTubeSource
                           ? 'Load Subtitles (AI if none)'
                           : 'Generate Lyrics with AI'}
                     </button>
@@ -701,10 +857,19 @@ export default function KaraokeStage({
 
                   const pText = primaryTextFor(cue);
                   const sText = secondaryTextFor(cue);
+                  const filterQ = lyricFilter.trim().toLowerCase();
+                  if (
+                    filterQ &&
+                    !pText.toLowerCase().includes(filterQ) &&
+                    !sText.toLowerCase().includes(filterQ)
+                  ) {
+                    return null;
+                  }
+                  const isPinned = pinnedSet.has(cue.id);
 
                   return (
                     <React.Fragment key={cue.id}>
-                      {showSectionHeader && (
+                      {showSectionHeader && !filterQ && (
                         <div
                           className={`lyric-section-divider intensity-${cue.intensity || 'normal'} ${
                             activeCue?.section === cue.section ? 'is-current-section' : ''
@@ -714,46 +879,77 @@ export default function KaraokeStage({
                           <span className="sec-rule" />
                         </div>
                       )}
-                      <button
-                        type="button"
+                      <div
                         ref={(el) => {
                           if (el) lineRefs.current.set(idx, el);
                           else lineRefs.current.delete(idx);
                         }}
-                        className={`lyric-cue-btn ${depthClass} status-${status} intensity-${cue.intensity || 'normal'} ${
-                          isTapTarget ? 'tap-target' : ''
-                        }`}
-                        onClick={() => {
-                          if (tapSync.active) {
-                            onTapStamp();
-                          } else {
-                            onSeekMs(cue.startMs);
-                          }
-                        }}
+                        className={`lyric-cue-row ${isPinned ? 'is-pinned' : ''}`}
                       >
-                        <span className="lyric-time-tag">{formatTime(cue.startMs / 1000)}</span>
-                        <span className="lyric-text-stack">
-                          <KaraokeLine
-                            cue={cue}
-                            text={pText}
-                            isOriginal={primaryTrack === 'original'}
-                            langCode={
-                              primaryTrack.startsWith('lang:')
-                                ? primaryTrack.slice(5)
-                                : song.sourceLanguage
+                        <button
+                          type="button"
+                          className={`lyric-cue-btn ${depthClass} status-${status} intensity-${cue.intensity || 'normal'} ${
+                            isTapTarget ? 'tap-target' : ''
+                          } ${filterQ ? 'is-filter-hit' : ''}`}
+                          onClick={() => {
+                            if (tapSync.active) {
+                              onTapStamp();
+                            } else {
+                              onSeekMs(cue.startMs);
                             }
-                            status={status}
-                            nowMs={nowMs}
-                            lyricMotion={lyricMotion}
-                            variant="stage"
-                          />
-                          {sText && (
-                            <span className={`lyric-sub-line status-${status}`}>
-                              {sText}
-                            </span>
-                          )}
-                        </span>
-                      </button>
+                          }}
+                        >
+                          <span className="lyric-time-tag">{formatTime(cue.startMs / 1000)}</span>
+                          <span className="lyric-text-stack">
+                            <KaraokeLine
+                              cue={cue}
+                              text={pText}
+                              isOriginal={primaryTrack === 'original'}
+                              langCode={
+                                primaryTrack.startsWith('lang:')
+                                  ? primaryTrack.slice(5)
+                                  : song.sourceLanguage
+                              }
+                              nextCueStartMs={idx + 1 < cues.length ? cues[idx + 1].startMs : null}
+                              songPace={songPace}
+                              audioCadence={audioCadenceMap?.get(cue.id) || null}
+                              status={status}
+                              nowMs={nowMs}
+                              lyricMotion={lyricMotion}
+                              variant="stage"
+                            />
+                            {sText && (
+                              <span className={`lyric-sub-line status-${status}`}>
+                                {sText}
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                        {!tapSync.active && (
+                          <div className="lyric-line-actions">
+                            {onTogglePinCue && (
+                              <button
+                                type="button"
+                                className={`lyric-act-btn ${isPinned ? 'is-pinned' : ''}`}
+                                title={isPinned ? 'Unpin favorite line' : 'Pin favorite line'}
+                                onClick={() => onTogglePinCue(cue.id)}
+                              >
+                                <Bookmark size={13} fill={isPinned ? 'currentColor' : 'none'} />
+                              </button>
+                            )}
+                            {onCopyLyric && (
+                              <button
+                                type="button"
+                                className="lyric-act-btn"
+                                title="Copy lyric line"
+                                onClick={() => onCopyLyric(sText ? `${pText}\n${sText}` : pText)}
+                              >
+                                <Copy size={13} />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </React.Fragment>
                   );
                 })}

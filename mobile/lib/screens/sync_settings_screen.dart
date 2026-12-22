@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/phone_media_bridge.dart';
 import '../services/sync_manager.dart';
@@ -34,27 +35,34 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
   String? _banner;
   bool _bannerOk = true;
   AppUpdateInfo? _upd;
+  UpdateDownloadState _updState = const UpdateDownloadState();
   bool _checkingUpd = false;
-  bool _installingUpd = false;
-  double _updProgress = 0;
-  String _updLabel = '';
-  String? _downloadedApkPath;
+  String _ytDlpVersion = '';
+  bool _updatingYtDlp = false;
+
+  void _onUpdateState(Map<String, dynamic> raw) {
+    if (!mounted) return;
+    setState(() => _updState = UpdateDownloadState.fromMap(raw));
+  }
 
   @override
   void initState() {
     super.initState();
+    PhoneMediaBridge.addUpdateDownloadListener(_onUpdateState);
+    PhoneMediaBridge.ytDlpVersion().then((v) {
+      if (mounted && v.isNotEmpty) setState(() => _ytDlpVersion = v);
+    });
+    UpdaterService.getCurrentDownloadState().then((st) {
+      if (mounted) setState(() => _updState = st);
+    });
     _lanUrlCtrl = TextEditingController(
       text: widget.sync.pcLanUrl.isNotEmpty ? widget.sync.pcLanUrl : '',
     );
     _repoCtrl = TextEditingController(
-      text: widget.sync.cloudRepo.isNotEmpty
-          ? widget.sync.cloudRepo
-          : '',
+      text: widget.sync.cloudRepo,
     );
     _dbUrlCtrl = TextEditingController(
-      text: widget.sync.cloudDbUrl.isNotEmpty
-          ? widget.sync.cloudDbUrl
-          : '',
+      text: widget.sync.cloudDbUrl,
     );
     _driveUrlCtrl = TextEditingController(
       text: widget.sync.driveBackupUrl,
@@ -63,6 +71,7 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
 
   @override
   void dispose() {
+    PhoneMediaBridge.removeUpdateDownloadListener(_onUpdateState);
     _lanUrlCtrl.dispose();
     _codeCtrl.dispose();
     _setupCodeCtrl.dispose();
@@ -84,6 +93,23 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
       _banner = text;
       _bannerOk = ok;
     });
+  }
+
+  /// Asks Android to exempt LyricStage from battery optimisation (the manifest
+  /// declares REQUEST_IGNORE_BATTERY_OPTIMIZATIONS for exactly this). Without
+  /// it Samsung/Xiaomi freeze the app after a few minutes of screen-off play.
+  Future<void> _requestIgnoreBatteryOptimizations() async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final status = await Permission.ignoreBatteryOptimizations.request();
+      messenger.showSnackBar(SnackBar(
+        content: Text(status.isGranted
+            ? 'Battery optimisation is off for LyricStage — background playback allowed.'
+            : 'Not allowed. You can still change it in Settings → Apps → LyricStage → Battery.'),
+      ));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('Could not open the battery setting: $e')));
+    }
   }
 
   Widget _card({required Widget child}) => Container(
@@ -221,7 +247,7 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
                     keyboardType: TextInputType.url,
                     decoration: const InputDecoration(
                       labelText: 'Cloud DB API URL',
-                      hintText: '',
+                      hintText: 'https://your-server.example.com/lyricstage/api.php',
                     ),
                   ),
                   const SizedBox(height: 8),
@@ -515,7 +541,7 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
                       controller: _lanUrlCtrl,
                       decoration: const InputDecoration(
                         labelText: 'PC Wi-Fi URL',
-                        hintText: '10.235.107.40:4785 or 192.168.1.50:4785',
+                        hintText: '192.168.1.50:4785 or 10.0.0.25:4785',
                       ),
                     ),
                     const SizedBox(height: 8),
@@ -835,7 +861,31 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
               ),
             ),
 
-            // 4) Self-Updater (In-App APK Download + SHA-256 Verify + Native Installer)
+            // Background playback (battery optimisation / Samsung sleeping apps)
+            _card(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'Background playback & lock screen',
+                    style: TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Playback keeps running even with the screen off or when you swipe LyricStage away from Recents, with Previous · Play-Pause · Next controls on your lock screen. '
+                    'On Samsung/Xiaomi phones, tap below (or put LyricStage in “Never sleeping apps”) so the OS never freezes background playback.',
+                    style: TextStyle(fontSize: 11.5, color: Color(0xBBFFE0F0)),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.battery_saver_outlined, size: 18),
+                    label: const Text('Allow playback with screen off'),
+                    onPressed: _requestIgnoreBatteryOptimizations,
+                  ),
+                ],
+              ),
+            ),
+            // 4) Self-Updater (Automatic Resumable Background APK Download + SHA-256 Verify + Native Installer)
             _card(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -851,26 +901,34 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
                               style: TextStyle(fontWeight: FontWeight.w800),
                             ),
                             Text(
-                              'In-app APK updater (SHA-256 verified · GitHub Releases)',
+                              'Auto-downloads in background · resumes if Wi-Fi changes',
                               style: TextStyle(fontSize: 11.5, color: Color(0x99FFE0F0)),
                             ),
                           ],
                         ),
                       ),
                       OutlinedButton(
-                        onPressed: (_checkingUpd || _installingUpd)
+                        onPressed: (_checkingUpd || _updState.isActive)
                             ? null
                             : () async {
-                                setState(() {
-                                  _checkingUpd = true;
-                                  _downloadedApkPath = null;
-                                });
+                                setState(() => _checkingUpd = true);
                                 try {
-                                  final info = await UpdaterService.checkLatest();
-                                  setState(() => _upd = info);
-                                  _msg(info.hasUpdate
-                                      ? 'Update available: ${info.latestTag}!'
-                                      : 'You are on the latest release (${info.latestTag}).');
+                                  final res = await UpdaterService.checkAndAutoDownload();
+                                  if (mounted) {
+                                    setState(() {
+                                      _upd = res.info;
+                                      _updState = res.state;
+                                    });
+                                  }
+                                  if (res.state.isReady) {
+                                    _msg('Update ${res.state.tag} is already downloaded & ready — tap Install Update!');
+                                  } else if (res.info?.hasUpdate == true) {
+                                    _msg('Found ${res.info!.latestTag} — downloading automatically in the background (resumes across Wi-Fi switches)!');
+                                  } else if (res.info != null) {
+                                    _msg('You are on the latest release (${res.info!.latestTag}).');
+                                  } else {
+                                    _msg('Could not reach GitHub Releases right now.', ok: false);
+                                  }
                                 } catch (e) {
                                   _msg('Update check failed: $e', ok: false);
                                 } finally {
@@ -881,16 +939,18 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
                       ),
                     ],
                   ),
-                  if (_upd?.hasUpdate == true) ...[
+                  if (_updState.isReady || _updState.isActive || _upd?.hasUpdate == true) ...[
                     const SizedBox(height: 10),
-                    if (_installingUpd) ...[
+                    if (_updState.isActive) ...[
                       Text(
-                        _updLabel.isNotEmpty ? _updLabel : 'Downloading update…',
+                        _updState.label.isNotEmpty
+                            ? _updState.label
+                            : 'Downloading ${_updState.tag} in background…',
                         style: const TextStyle(fontSize: 12, color: Color(0xDDFFE0F0)),
                       ),
                       const SizedBox(height: 6),
                       LinearProgressIndicator(
-                        value: _updProgress > 0 ? _updProgress : null,
+                        value: _updState.progress > 0 ? _updState.progress : null,
                         minHeight: 5,
                         borderRadius: BorderRadius.circular(4),
                       ),
@@ -900,69 +960,233 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
                           Expanded(
                             child: FilledButton.icon(
                               onPressed: () async {
-                                setState(() {
-                                  _installingUpd = true;
-                                  _updProgress = 0.02;
-                                  _updLabel = 'Preparing ${_upd!.latestTag}…';
-                                });
                                 try {
-                                  if (_downloadedApkPath != null) {
-                                    final st = await PhoneMediaBridge.installApk(
-                                        _downloadedApkPath!);
+                                  if (_updState.isReady) {
+                                    final st = await PhoneMediaBridge.installApk(_updState.apkPath);
                                     _msg(st == 'needs_permission'
-                                        ? 'Allow "Install unknown apps" for LyricStage in Settings, then tap Install again.'
-                                        : 'Android installer launched for ${_upd!.latestTag}!');
-                                  } else {
-                                    final res = await UpdaterService.downloadAndInstall(
-                                      _upd!,
-                                      onProgress: (p, label) {
-                                        if (mounted) {
-                                          setState(() {
-                                            _updProgress = p;
-                                            _updLabel = label;
-                                          });
-                                        }
-                                      },
-                                    );
-                                    _downloadedApkPath = res.apkPath;
-                                    _msg(res.status == 'needs_permission'
-                                        ? 'Enable "Install unknown apps" for LyricStage, then tap Install ${_upd!.latestTag} again.'
-                                        : 'Installer launched (${_upd!.latestTag}${res.verifiedSha256 ? ' · SHA-256 ✓' : ''})!');
+                                        ? 'Allow "Install unknown apps" for LyricStage in Settings, then tap Install Update again.'
+                                        : 'Android installer launched for ${_updState.tag}${_updState.verifiedSha256 ? ' · SHA-256 ✓' : ''}!');
+                                  } else if (_upd != null) {
+                                    final nextSt = await UpdaterService.startBackgroundDownload(_upd!);
+                                    if (mounted) setState(() => _updState = nextSt);
+                                    _msg('Downloading ${_upd!.latestTag} in background — you can leave the app, we will notify you when ready!');
                                   }
                                 } catch (e) {
                                   _msg(
-                                    'In-app install failed: ${e.toString().replaceFirst('Exception: ', '')}. Try "Browser" fallback.',
+                                    'Update error: ${e.toString().replaceFirst('Exception: ', '')}',
                                     ok: false,
                                   );
-                                } finally {
-                                  if (mounted) setState(() => _installingUpd = false);
                                 }
                               },
-                              icon: const Icon(Icons.system_update_rounded, size: 17),
-                              label: Text(_downloadedApkPath != null
-                                  ? 'Install ${_upd!.latestTag}'
-                                  : 'Download & Install ${_upd!.latestTag}'),
+                              style: _updState.isReady
+                                  ? FilledButton.styleFrom(
+                                      backgroundColor: const Color(0xFF34D399),
+                                      foregroundColor: Colors.black,
+                                    )
+                                  : null,
+                              icon: Icon(
+                                _updState.isReady
+                                    ? Icons.install_mobile_rounded
+                                    : Icons.system_update_rounded,
+                                size: 17,
+                              ),
+                              label: Text(_updState.isReady
+                                  ? 'Install Update ${_updState.tag}'
+                                  : 'Download ${_upd?.latestTag ?? _updState.tag}'),
                             ),
                           ),
-                          const SizedBox(width: 8),
-                          OutlinedButton(
-                            onPressed: () async {
-                              final target = _upd!.apkUrl.isNotEmpty
-                                  ? _upd!.apkUrl
-                                  : _upd!.releaseUrl;
-                              final ok = await launchUrl(
-                                Uri.parse(target),
-                                mode: LaunchMode.externalApplication,
-                              );
-                              if (!ok) {
-                                _msg('Could not open browser for $target', ok: false);
-                              }
-                            },
-                            child: const Text('Browser'),
-                          ),
+                          if (_upd != null) ...[
+                            const SizedBox(width: 8),
+                            OutlinedButton(
+                              onPressed: () async {
+                                final target = _upd!.apkUrl.isNotEmpty
+                                    ? _upd!.apkUrl
+                                    : _upd!.releaseUrl;
+                                final u = Uri.tryParse(target);
+                                final ok = u != null &&
+                                    await launchUrl(
+                                      u,
+                                      mode: LaunchMode.externalApplication,
+                                    );
+                                if (!ok) {
+                                  _msg('Could not open browser for $target', ok: false);
+                                }
+                              },
+                              child: const Text('Browser'),
+                            ),
+                          ],
                         ],
                       ),
                   ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            _card(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(Icons.translate_rounded, size: 18),
+                      SizedBox(width: 8),
+                      Text(
+                        'Lyrics Language & Auto-Translate',
+                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Choose what language songs open in by default, and optionally auto-translate every newly added song.',
+                    style: TextStyle(fontSize: 12, color: Color(0xAAFFE0F0)),
+                  ),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    initialValue: widget.sync.defaultDisplayTrack,
+                    decoration: const InputDecoration(
+                      labelText: 'Default Song Display Language',
+                      isDense: true,
+                    ),
+                    items: [
+                      const DropdownMenuItem(
+                        value: 'original',
+                        child: Text('Original Lyrics'),
+                      ),
+                      const DropdownMenuItem(
+                        value: 'english',
+                        child: Text('English'),
+                      ),
+                      const DropdownMenuItem(
+                        value: 'phonetic',
+                        child: Text('Sounds Like (Phonetic)'),
+                      ),
+                      for (final l in SyncManager.supportedLanguages)
+                        if (l.code != 'en')
+                          DropdownMenuItem(
+                            value: 'lang:${l.code}',
+                            child: Text('${l.name} (${l.nativeName})'),
+                          ),
+                    ],
+                    onChanged: (v) async {
+                      if (v == null) return;
+                      await widget.sync.saveLanguagePrefs(defaultTrack: v);
+                      _msg('Default display language: ${SyncManager.labelForTrackKey(v)}');
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value: widget.sync.autoTranslateOnImport,
+                    onChanged: (v) async {
+                      await widget.sync.saveLanguagePrefs(autoTranslate: v);
+                      _msg(v
+                          ? 'Auto-translate enabled for newly added songs.'
+                          : 'Auto-translate disabled (songs stay in original language).');
+                    },
+                    title: const Text(
+                      'Auto-translate every added song (optional)',
+                      style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: const Text(
+                      'Off by default. Uses your Gemini key once when adding a new song.',
+                      style: TextStyle(fontSize: 11.5),
+                    ),
+                  ),
+                  if (widget.sync.autoTranslateOnImport) ...[
+                    const SizedBox(height: 4),
+                    DropdownButtonFormField<String>(
+                      initialValue: widget.sync.autoTranslateLang,
+                      decoration: const InputDecoration(
+                        labelText: 'Auto-Translate Target Language',
+                        isDense: true,
+                      ),
+                      items: [
+                        const DropdownMenuItem(value: 'en', child: Text('English')),
+                        const DropdownMenuItem(
+                          value: 'phonetic',
+                          child: Text('Sounds Like (Phonetic)'),
+                        ),
+                        for (final l in SyncManager.supportedLanguages)
+                          if (l.code != 'en')
+                            DropdownMenuItem(
+                              value: l.code,
+                              child: Text('${l.name} (${l.nativeName})'),
+                            ),
+                      ],
+                      onChanged: (v) async {
+                        if (v == null) return;
+                        await widget.sync.saveLanguagePrefs(targetLang: v);
+                        _msg('Auto-translate target: ${SyncManager.resolveAutoTranslateSpec(v).label}');
+                      },
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            _card(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(Icons.download_for_offline_rounded, size: 18),
+                      SizedBox(width: 8),
+                      Text(
+                        'On-Device Downloader Engine (yt-dlp)',
+                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _ytDlpVersion.isNotEmpty
+                                  ? 'yt-dlp $_ytDlpVersion'
+                                  : 'On-device yt-dlp ready',
+                              style: const TextStyle(
+                                  fontSize: 13, fontWeight: FontWeight.w700),
+                            ),
+                            const SizedBox(height: 2),
+                            const Text(
+                              'Powers standalone YouTube & Suno downloads. Update if YouTube changes extractors.',
+                              style: TextStyle(fontSize: 11.5, color: Color(0x99FFE0F0)),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton(
+                        onPressed: _updatingYtDlp
+                            ? null
+                            : () async {
+                                setState(() => _updatingYtDlp = true);
+                                try {
+                                  final res = await PhoneMediaBridge.ytDlpUpdate(nightly: true);
+                                  if (mounted && res.version.isNotEmpty) {
+                                    setState(() => _ytDlpVersion = res.version);
+                                  }
+                                  _msg(
+                                    res.status == 'ALREADY_UP_TO_DATE'
+                                        ? 'yt-dlp is already up to date (${res.version}).'
+                                        : 'Updated yt-dlp (${res.version})!',
+                                  );
+                                } catch (e) {
+                                  _msg('yt-dlp update failed: $e', ok: false);
+                                } finally {
+                                  if (mounted) setState(() => _updatingYtDlp = false);
+                                }
+                              },
+                        child: Text(_updatingYtDlp ? 'Updating…' : 'Update'),
+                      ),
+                    ],
+                  ),
                 ],
               ),
             ),

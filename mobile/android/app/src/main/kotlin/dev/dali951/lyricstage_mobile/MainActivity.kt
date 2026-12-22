@@ -10,12 +10,19 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import com.ryanheise.audioservice.AudioServiceActivity
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -24,14 +31,131 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 
 class MainActivity : AudioServiceActivity() {
+    companion object {
+        private const val SHARE_SHORTCUT_ID = "import_to_lyricstage"
+        private const val SHARE_CATEGORY = "dev.dali951.lyricstage_mobile.category.SHARE_SONG_LINK"
+        @Volatile private var pendingSharedText: String? = null
+    }
+
     private val channelName = "dev.dali951.lyricstage/media_store"
     private val pickAudioReqCode = 47851
+    private val pickImageReqCode = 47852
+    private var mediaChannel: MethodChannel? = null
     private var pendingPickResult: MethodChannel.Result? = null
+    private var pendingImageResult: MethodChannel.Result? = null
+    @Volatile private var ytDlpInitialized = false
+    @Volatile private var ytDlpAutoUpdatedSession = false
+    private val ytDlpLock = Any()
+
+    // CRITICAL: Keep the shared AudioService FlutterEngine alive when the user
+    // swipes LyricStage away from Android Recents so playback & background
+    // updates continue uninterrupted!
+    override fun shouldDestroyEngineWithHost(): Boolean = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        publishDirectShareShortcut()
+        extractSharedText(intent)?.let { shared ->
+            pendingSharedText = shared
+            reportDirectShareUsed()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (pendingSharedText != null) {
+            dispatchPendingSharedText()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val shared = extractSharedText(intent)
+        if (!shared.isNullOrBlank()) {
+            pendingSharedText = shared
+            reportDirectShareUsed()
+            dispatchPendingSharedText()
+        }
+    }
+
+    private fun publishDirectShareShortcut() {
+        try {
+            val shortcutIntent = Intent(this, MainActivity::class.java).apply {
+                action = Intent.ACTION_VIEW
+            }
+            val shortcut = ShortcutInfoCompat.Builder(this, SHARE_SHORTCUT_ID)
+                .setShortLabel("Import to LyricStage")
+                .setLongLabel("Import song to LyricStage")
+                .setIcon(IconCompat.createWithResource(this, R.mipmap.ic_launcher))
+                .setIntent(shortcutIntent)
+                .setLongLived(true)
+                .setCategories(setOf(SHARE_CATEGORY))
+                .setRank(0)
+                .build()
+            ShortcutManagerCompat.pushDynamicShortcut(this, shortcut)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun reportDirectShareUsed() {
+        try {
+            ShortcutManagerCompat.reportShortcutUsed(this, SHARE_SHORTCUT_ID)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun dispatchPendingSharedText() {
+        val shared = pendingSharedText ?: return
+        val ch = mediaChannel ?: return
+        runOnUiThread {
+            try {
+                ch.invokeMethod("onSharedText", shared, object : MethodChannel.Result {
+                    override fun success(result: Any?) {
+                        if (result == true && pendingSharedText == shared) {
+                            pendingSharedText = null
+                        }
+                    }
+
+                    override fun error(code: String, msg: String?, details: Any?) {}
+                    override fun notImplemented() {}
+                })
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun extractSharedText(intent: Intent?): String? {
+        if (intent == null) return null
+        if (intent.action == Intent.ACTION_SEND &&
+            (intent.type == null || intent.type?.startsWith("text/") == true)
+        ) {
+            val txt = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+            if (!txt.isNullOrEmpty()) return txt
+            val subj = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()
+            if (!subj.isNullOrEmpty()) return subj
+            val clip = intent.clipData
+            if (clip != null && clip.itemCount > 0) {
+                val coerced = clip.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+                if (!coerced.isNullOrEmpty()) return coerced
+            }
+        }
+        return null
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
-            .setMethodCallHandler { call, result ->
+        val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+        mediaChannel = ch
+        UpdateDownloadService.onStateChanged = { state ->
+            runOnUiThread {
+                try {
+                    mediaChannel?.invokeMethod("onUpdateDownloadState", state)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        ch.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "scanAudioFiles" -> {
                         Thread {
@@ -88,6 +212,48 @@ class MainActivity : AudioServiceActivity() {
                             result.error("INSTALL_ERROR", e.message, null)
                         }
                     }
+                    "startBackgroundUpdateDownload" -> {
+                        val tag = call.argument<String>("tag") ?: ""
+                        val apkUrl = call.argument<String>("apkUrl") ?: ""
+                        val apkName = call.argument<String>("apkName") ?: ""
+                        val apkSizeBytes = (call.argument<Number>("apkSizeBytes")?.toLong()) ?: 0L
+                        val checksumUrl = call.argument<String>("checksumUrl") ?: ""
+                        val releaseUrl = call.argument<String>("releaseUrl") ?: ""
+                        try {
+                            val svcIntent = Intent(this, UpdateDownloadService::class.java).apply {
+                                putExtra(UpdateDownloadService.EXTRA_TAG, tag)
+                                putExtra(UpdateDownloadService.EXTRA_APK_URL, apkUrl)
+                                putExtra(UpdateDownloadService.EXTRA_APK_NAME, apkName)
+                                putExtra(UpdateDownloadService.EXTRA_APK_SIZE, apkSizeBytes)
+                                putExtra(UpdateDownloadService.EXTRA_CHECKSUM_URL, checksumUrl)
+                                putExtra(UpdateDownloadService.EXTRA_RELEASE_URL, releaseUrl)
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                startForegroundService(svcIntent)
+                            } else {
+                                startService(svcIntent)
+                            }
+                            result.success(UpdateDownloadService.getCurrentState(applicationContext))
+                        } catch (e: Exception) {
+                            result.error("UPDATE_SVC_ERROR", e.message, null)
+                        }
+                    }
+                    "getUpdateDownloadState" -> {
+                        result.success(UpdateDownloadService.getCurrentState(applicationContext))
+                    }
+                    "showUpdateReadyNotification" -> {
+                        val tag = call.argument<String>("tag") ?: ""
+                        val apkPath = call.argument<String>("apkPath") ?: ""
+                        val verified = call.argument<Boolean>("verifiedSha256") ?: false
+                        if (tag.isNotEmpty() && apkPath.isNotEmpty()) {
+                            UpdateDownloadService.postReadyNotification(applicationContext, tag, apkPath, verified)
+                        }
+                        result.success(true)
+                    }
+                    "clearReadyUpdate" -> {
+                        UpdateDownloadService.clearReadyUpdate(applicationContext)
+                        result.success(true)
+                    }
                     "copyContentUriToFile" -> {
                         val uriStr = call.argument<String>("contentUri") ?: ""
                         val destPath = call.argument<String>("destPath") ?: ""
@@ -120,9 +286,95 @@ class MainActivity : AudioServiceActivity() {
                         @Suppress("DEPRECATION")
                         startActivityForResult(intent, pickAudioReqCode)
                     }
+                    "pickImageFile" -> {
+                        if (pendingImageResult != null) {
+                            result.error("BUSY", "Image picker already open", null)
+                            return@setMethodCallHandler
+                        }
+                        pendingImageResult = result
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "image/*"
+                        }
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(intent, pickImageReqCode)
+                    }
+                    "consumeInitialSharedText" -> {
+                        val txt = pendingSharedText
+                        pendingSharedText = null
+                        result.success(txt)
+                    }
+                    "setKeepScreenOn" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        runOnUiThread {
+                            if (enabled) {
+                                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            } else {
+                                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            }
+                            result.success(true)
+                        }
+                    }
+                    "ytDlpDownloadAudio" -> {
+                        val url = call.argument<String>("url") ?: ""
+                        val outputDir = call.argument<String>("outputDir") ?: ""
+                        val filePrefix = call.argument<String>("filePrefix") ?: "ytdlp_audio"
+                        val autoUpdateOnRetry = call.argument<Boolean>("autoUpdateOnRetry") ?: true
+                        Thread {
+                            try {
+                                val info = downloadAudioWithYtDlp(url, outputDir, filePrefix, autoUpdateOnRetry)
+                                runOnUiThread { result.success(info) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error("YTDLP_ERROR", e.message ?: "yt-dlp failed", null)
+                                }
+                            }
+                        }.start()
+                    }
+                    "ytDlpUpdate" -> {
+                        val nightly = call.argument<Boolean>("nightly") ?: false
+                        Thread {
+                            try {
+                                ensureYtDlpInitialized()
+                                val channel = if (nightly) {
+                                    YoutubeDL.UpdateChannel.NIGHTLY
+                                } else {
+                                    YoutubeDL.UpdateChannel.STABLE
+                                }
+                                val status = YoutubeDL.getInstance().updateYoutubeDL(applicationContext, channel)
+                                val ver = YoutubeDL.getInstance().version(applicationContext) ?: ""
+                                runOnUiThread {
+                                    result.success(
+                                        mapOf(
+                                            "status" to (status?.name ?: "DONE"),
+                                            "version" to ver
+                                        )
+                                    )
+                                }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error("YTDLP_UPDATE_ERROR", e.message ?: "yt-dlp update failed", null)
+                                }
+                            }
+                        }.start()
+                    }
+                    "ytDlpVersion" -> {
+                        Thread {
+                            try {
+                                ensureYtDlpInitialized()
+                                val ver = YoutubeDL.getInstance().version(applicationContext) ?: ""
+                                runOnUiThread { result.success(ver) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.success("") }
+                            }
+                        }.start()
+                    }
                     else -> result.notImplemented()
                 }
             }
+        if (pendingSharedText != null) {
+            dispatchPendingSharedText()
+        }
     }
 
     /**
@@ -244,9 +496,10 @@ class MainActivity : AudioServiceActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == pickAudioReqCode) {
-            val cb = pendingPickResult
-            pendingPickResult = null
+        if (requestCode == pickAudioReqCode || requestCode == pickImageReqCode) {
+            val isImage = requestCode == pickImageReqCode
+            val cb = if (isImage) pendingImageResult else pendingPickResult
+            if (isImage) pendingImageResult = null else pendingPickResult = null
             if (cb == null) return
             if (resultCode != Activity.RESULT_OK || data?.data == null) {
                 cb.success(null)
@@ -255,7 +508,7 @@ class MainActivity : AudioServiceActivity() {
             val uri = data.data!!
             Thread {
                 try {
-                    var displayName = "track.mp3"
+                    var displayName = if (isImage) "cover.jpg" else "track.mp3"
                     contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                         if (c.moveToFirst()) {
                             val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -263,10 +516,11 @@ class MainActivity : AudioServiceActivity() {
                         }
                     }
                     val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                    val tmp = File(cacheDir, "ls_pick_${System.currentTimeMillis()}_$safeName")
+                    val prefix = if (isImage) "ls_img_" else "ls_pick_"
+                    val tmp = File(cacheDir, "${prefix}${System.currentTimeMillis()}_$safeName")
                     contentResolver.openInputStream(uri)?.use { inp ->
                         FileOutputStream(tmp).use { out -> inp.copyTo(out) }
-                    } ?: throw IllegalStateException("Cannot read selected audio file")
+                    } ?: throw IllegalStateException("Cannot read selected file")
                     runOnUiThread {
                         cb.success(mapOf("path" to tmp.absolutePath, "name" to displayName))
                     }
@@ -464,5 +718,113 @@ class MainActivity : AudioServiceActivity() {
                 "fileName" to safeName
             )
         }
+    }
+
+    private fun ensureYtDlpInitialized() {
+        if (ytDlpInitialized) return
+        synchronized(ytDlpLock) {
+            if (ytDlpInitialized) return
+            YoutubeDL.getInstance().init(applicationContext)
+            ytDlpInitialized = true
+        }
+    }
+
+    /**
+     * Downloads best native audio stream on-device via bundled yt-dlp (no ffmpeg needed).
+     * If yt-dlp falls back to a muxed MP4 container (e.g. format 18), automatically remuxes
+     * out the pure audio track into .m4a using Android's native MediaExtractor + MediaMuxer.
+     */
+    private fun downloadAudioWithYtDlp(
+        url: String,
+        outputDirPath: String,
+        rawPrefix: String,
+        autoUpdateOnRetry: Boolean
+    ): Map<String, Any> {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isEmpty()) {
+            throw IllegalArgumentException("Missing URL for yt-dlp download")
+        }
+        ensureYtDlpInitialized()
+
+        val outDir = if (outputDirPath.isNotEmpty()) File(outputDirPath) else File(cacheDir, "ytdlp")
+        outDir.mkdirs()
+        val prefix = rawPrefix.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifEmpty { "ytdlp_audio" }
+
+        fun cleanPrefixFiles() {
+            outDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith("$prefix.")) {
+                    try { f.delete() } catch (_: Exception) {}
+                }
+            }
+        }
+
+        fun runOnce(): File {
+            cleanPrefixFiles()
+            val req = YoutubeDLRequest(cleanUrl).apply {
+                addOption("-f", "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[ext=webm]/bestaudio[acodec!=none]/18/best")
+                addOption("--no-playlist")
+                addOption("--no-part")
+                addOption("--no-mtime")
+                addOption("--socket-timeout", "20")
+                addOption("--retries", "3")
+                addOption("--fragment-retries", "3")
+                addOption("-o", "${outDir.absolutePath}/$prefix.%(ext)s")
+            }
+            YoutubeDL.getInstance().execute(req, "ls_dl_${System.currentTimeMillis()}", null)
+            val found = outDir.listFiles()
+                ?.filter { f ->
+                    f.isFile &&
+                        f.name.startsWith("$prefix.") &&
+                        !f.name.endsWith(".part") &&
+                        !f.name.endsWith(".ytdl") &&
+                        f.length() >= 4096L
+                }
+                ?.maxByOrNull { it.length() }
+            if (found == null) {
+                throw IllegalStateException("yt-dlp completed without producing an audio file")
+            }
+            return found
+        }
+
+        var downloaded: File = try {
+            runOnce()
+        } catch (firstErr: Exception) {
+            if (autoUpdateOnRetry && !ytDlpAutoUpdatedSession) {
+                ytDlpAutoUpdatedSession = true
+                try {
+                    YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.NIGHTLY)
+                } catch (_: Exception) {
+                    try {
+                        YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.STABLE)
+                    } catch (_: Exception) {}
+                }
+                runOnce()
+            } else {
+                throw firstErr
+            }
+        }
+
+        val dotIdx = downloaded.name.lastIndexOf('.')
+        var ext = if (dotIdx >= 0) downloaded.name.substring(dotIdx).lowercase() else ".m4a"
+        // If yt-dlp fell back to muxed MP4 (format 18), extract pure AAC audio into .m4a
+        if (ext == ".mp4") {
+            val remuxed = File(outDir, "${prefix}_audio.m4a")
+            try {
+                val len = remuxAudioTrackFromMp4(downloaded.absolutePath, remuxed.absolutePath)
+                if (len >= 4096L && remuxed.exists()) {
+                    try { downloaded.delete() } catch (_: Exception) {}
+                    downloaded = remuxed
+                    ext = ".m4a"
+                }
+            } catch (_: Exception) {
+                // Keep playable .mp4 if remux is unsupported on this stream
+            }
+        }
+
+        return mapOf(
+            "path" to downloaded.absolutePath,
+            "ext" to ext,
+            "sizeBytes" to downloaded.length()
+        )
     }
 }

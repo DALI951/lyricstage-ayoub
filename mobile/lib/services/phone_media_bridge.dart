@@ -59,6 +59,88 @@ class PhoneMediaBridge {
       MethodChannel('dev.dali951.lyricstage/media_store');
   static const String _ignoredPrefKey = 'ls_scan_ignored_v1';
   static const String _importedPrefKey = 'ls_scan_imported_v1';
+  static void Function(String text)? _sharedTextHandler;
+  static String? _bufferedSharedText;
+  static final Set<void Function(Map<String, dynamic> state)> _updateStateListeners = {};
+  static bool _channelHandlerBound = false;
+
+  static void _ensureChannelHandler() {
+    if (_channelHandlerBound) return;
+    _channelHandlerBound = true;
+    _ch.setMethodCallHandler((call) async {
+      if (call.method == 'onSharedText') {
+        final text = (call.arguments ?? '').toString().trim();
+        if (text.isEmpty) return false;
+        final handler = _sharedTextHandler;
+        if (handler != null) {
+          handler(text);
+          return true;
+        }
+        // Buffer until HomeScreen mounts and registers its listener.
+        _bufferedSharedText = text;
+        return true;
+      } else if (call.method == 'onUpdateDownloadState') {
+        if (call.arguments is Map) {
+          final map = Map<String, dynamic>.from(call.arguments as Map);
+          for (final cb in List<void Function(Map<String, dynamic>)>.from(_updateStateListeners)) {
+            cb(map);
+          }
+        }
+      }
+      return null;
+    });
+  }
+
+  /// Registers a listener for live Android Share-Sheet (`ACTION_SEND`) payloads
+  /// while the app is already running.
+  static void setSharedTextListener(void Function(String text)? onSharedText) {
+    _sharedTextHandler = onSharedText;
+    _ensureChannelHandler();
+    if (onSharedText != null && _bufferedSharedText != null) {
+      final pending = _bufferedSharedText!;
+      _bufferedSharedText = null;
+      onSharedText(pending);
+    }
+  }
+
+  /// Registers a listener for live background APK update download progress / ready events.
+  static void addUpdateDownloadListener(
+    void Function(Map<String, dynamic> state) onState,
+  ) {
+    _updateStateListeners.add(onState);
+    _ensureChannelHandler();
+  }
+
+  static void removeUpdateDownloadListener(
+    void Function(Map<String, dynamic> state) onState,
+  ) {
+    _updateStateListeners.remove(onState);
+  }
+
+  /// Returns and clears any Android Share-Sheet text that launched or resumed the app.
+  static Future<String?> consumeInitialSharedText() async {
+    final buffered = _bufferedSharedText?.trim() ?? '';
+    if (buffered.isNotEmpty) {
+      _bufferedSharedText = null;
+      return buffered;
+    }
+    if (!Platform.isAndroid) return null;
+    try {
+      final text = await _ch.invokeMethod<String>('consumeInitialSharedText');
+      final clean = text?.trim() ?? '';
+      return clean.isEmpty ? null : clean;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Toggles Android `FLAG_KEEP_SCREEN_ON` (used while singing on the Stage tab).
+  static Future<void> setKeepScreenOn(bool enabled) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<bool>('setKeepScreenOn', {'enabled': enabled});
+    } catch (_) {}
+  }
 
   static Future<bool> requestAudioScanPermission() async {
     if (!Platform.isAndroid) return true;
@@ -141,6 +223,15 @@ class PhoneMediaBridge {
     return (file: File(p), name: (res['name'] ?? 'track.mp3').toString());
   }
 
+  static Future<({File file, String name})?> pickSingleImageFile() async {
+    if (!Platform.isAndroid) return null;
+    final res = await _ch.invokeMethod<Map<dynamic, dynamic>>('pickImageFile');
+    if (res == null) return null;
+    final p = (res['path'] ?? '').toString();
+    if (p.isEmpty) return null;
+    return (file: File(p), name: (res['name'] ?? 'cover.jpg').toString());
+  }
+
   /// Extracts pure compressed audio (.m4a) from a muxed MP4 using Android's native
   /// MediaExtractor + MediaMuxer (fast, zero re-encoding).
   static Future<int> extractAudioFromMp4({
@@ -153,6 +244,61 @@ class PhoneMediaBridge {
       'destPath': destPath,
     });
     return (len ?? 0).toInt();
+  }
+
+  /// Downloads audio on-device via bundled `yt-dlp` (youtubedl-android).
+  /// Works standalone on Android for YouTube, Suno, and hundreds of sites even
+  /// when `youtube_explode_dart` is rejected with HTTP 403 / bot checks.
+  static Future<({File file, String ext, int sizeBytes})?> ytDlpDownloadAudio({
+    required String url,
+    required String outputDir,
+    String filePrefix = 'ytdlp_audio',
+    bool autoUpdateOnRetry = true,
+  }) async {
+    if (!Platform.isAndroid) return null;
+    final res = await _ch.invokeMethod<Map<dynamic, dynamic>>(
+      'ytDlpDownloadAudio',
+      {
+        'url': url,
+        'outputDir': outputDir,
+        'filePrefix': filePrefix,
+        'autoUpdateOnRetry': autoUpdateOnRetry,
+      },
+    );
+    if (res == null) return null;
+    final p = (res['path'] ?? '').toString();
+    if (p.isEmpty) return null;
+    final extRaw = (res['ext'] ?? '.m4a').toString().toLowerCase();
+    final ext = extRaw.startsWith('.') ? extRaw : '.$extRaw';
+    final sz = (res['sizeBytes'] is num) ? (res['sizeBytes'] as num).toInt() : 0;
+    return (file: File(p), ext: ext, sizeBytes: sz);
+  }
+
+  /// Updates the on-device `yt-dlp` binary directly from GitHub releases.
+  static Future<({String status, String version})> ytDlpUpdate({
+    bool nightly = false,
+  }) async {
+    if (!Platform.isAndroid) {
+      return (status: 'UNSUPPORTED', version: '');
+    }
+    final res = await _ch.invokeMethod<Map<dynamic, dynamic>>(
+      'ytDlpUpdate',
+      {'nightly': nightly},
+    );
+    return (
+      status: (res?['status'] ?? 'DONE').toString(),
+      version: (res?['version'] ?? '').toString(),
+    );
+  }
+
+  static Future<String> ytDlpVersion() async {
+    if (!Platform.isAndroid) return '';
+    try {
+      final v = await _ch.invokeMethod<String>('ytDlpVersion');
+      return (v ?? '').trim();
+    } catch (_) {
+      return '';
+    }
   }
 
   static Future<bool> canInstallPackages() async {
@@ -171,6 +317,64 @@ class PhoneMediaBridge {
       'apkPath': apkPath,
     });
     return status ?? 'launched';
+  }
+
+  /// Starts the native resumable background foreground service to download an update APK.
+  /// Survives Wi-Fi switches and app removal from Recents.
+  static Future<Map<String, dynamic>> startBackgroundUpdateDownload({
+    required String tag,
+    required String apkUrl,
+    String apkName = '',
+    int apkSizeBytes = 0,
+    String checksumUrl = '',
+    String releaseUrl = '',
+  }) async {
+    if (!Platform.isAndroid) return const {'status': 'unsupported'};
+    final raw = await _ch.invokeMethod<Map<dynamic, dynamic>>(
+      'startBackgroundUpdateDownload',
+      {
+        'tag': tag,
+        'apkUrl': apkUrl,
+        'apkName': apkName,
+        'apkSizeBytes': apkSizeBytes,
+        'checksumUrl': checksumUrl,
+        'releaseUrl': releaseUrl,
+      },
+    );
+    return raw != null ? Map<String, dynamic>.from(raw) : const {'status': 'idle'};
+  }
+
+  /// Reads the live background download state or any already-downloaded ready APK on disk.
+  static Future<Map<String, dynamic>> getUpdateDownloadState() async {
+    if (!Platform.isAndroid) return const {'status': 'idle'};
+    try {
+      final raw = await _ch.invokeMethod<Map<dynamic, dynamic>>('getUpdateDownloadState');
+      return raw != null ? Map<String, dynamic>.from(raw) : const {'status': 'idle'};
+    } catch (_) {
+      return const {'status': 'idle'};
+    }
+  }
+
+  static Future<void> showUpdateReadyNotification({
+    required String tag,
+    required String apkPath,
+    bool verifiedSha256 = false,
+  }) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<bool>('showUpdateReadyNotification', {
+        'tag': tag,
+        'apkPath': apkPath,
+        'verifiedSha256': verifiedSha256,
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> clearReadyUpdate() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<bool>('clearReadyUpdate');
+    } catch (_) {}
   }
 
   // ---- Persistent "Never Scan Again" ignore list ----

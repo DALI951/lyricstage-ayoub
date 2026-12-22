@@ -35,8 +35,29 @@ jobs:
           Get-ChildItem "dist-desktop\*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
             Copy-Item $_.FullName "dist\" -Force
           }
+          if (Test-Path "dist-extension\lyricstage-extension.crx") {
+            Copy-Item "dist-extension\lyricstage-extension.crx" "dist\lyricstage-extension.crx" -Force
+          }
           Compress-Archive -Path "extension\*" -DestinationPath "dist\lyricstage-extension.zip" -Force
           Copy-Item "packaging\README-AYOUB.txt" "dist\README.txt" -Force
+
+          # Legacy portable ZIP (source-layout) so older in-app updaters (<=2.4.5) can self-update.
+          # Must have server/index.js at ZIP ROOT (old updater checks for it there). Preserves user data/ on target.
+          $stage = "dist-portable"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          foreach ($d in @('server','scripts','extension','cloud')) {
+            if (Test-Path $d) { Copy-Item $d "$stage/$d" -Recurse -Force }
+          }
+          # Only the BUILT client is needed (the old updater mirrors client\dist).
+          # Copying all of client/ and then client/dist again nested it as client/dist/dist.
+          if (Test-Path 'client/dist') {
+            New-Item -ItemType Directory -Force -Path "$stage/client" | Out-Null
+            Copy-Item 'client/dist' "$stage/client/dist" -Recurse -Force
+          }
+          foreach ($f in @('package.json','package-lock.json','README.md','AGENTS.md','RULES.md','HANDOFF.md')) {
+            if (Test-Path $f) { Copy-Item $f "$stage/" -Force }
+          }
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/lyricstage-windows-portable.zip" -Force
 
       - uses: actions/upload-artifact@v4
         with:
