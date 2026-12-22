@@ -150,7 +150,7 @@ const APP_VERSION = (() => {
     return process.env.LYRICSTAGE_VERSION || '0.0.0';
   }
 })();
-const GITHUB_REPO = '';
+const GITHUB_REPO = 'DALI951/lyricstage-ayoub';
 const DISCOVERY_PORT = 4786;
 const DISCOVERY_MAGIC = 'LYRICSTAGE_DISCOVER_V1';
 let _updateCache = { at: 0, data: null };
@@ -722,20 +722,6 @@ app.get('/api/update/status', (_req, res) => {
 });
 
 app.get('/api/update/check', async (req, res) => {
-  if (SOLO_EDITION) {
-    return res.json({
-      ok: true,
-      currentVersion: APP_VERSION,
-      latestTag: `v${APP_VERSION}`,
-      hasUpdate: false,
-      canSelfInstall: false,
-      releaseUrl: '',
-      downloadUrl: '',
-      apkUrl: '',
-      checksumUrl: '',
-      notes: 'This is the offline LyricStage build — updates are delivered manually.',
-    });
-  }
   const force = req.query.force === '1';
   const dlState = getEffectiveUpdateDownloadState();
   if (!force && _updateCache.data && Date.now() - _updateCache.at < 30 * 60 * 1000) {
