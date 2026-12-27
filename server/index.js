@@ -806,23 +806,14 @@ function startBackgroundPcUpdateDownload(info) {
   if (!info?.hasUpdate || !info?.canSelfInstall) {
     return null;
   }
-  const existingReady = readReadyUpdate(UPDATES_DIR, APP_VERSION);
-  if (existingReady && compareSemver(existingReady.tag, info.latestTag) >= 0) {
-    publishPcUpdateState(existingReady);
-    try {
-      globalThis.__lyricstageOnUpdateReady?.(existingReady);
-    } catch {
-      // ignore
-    }
-    return Promise.resolve(existingReady);
-  }
   if (_updateDownloadPromise && _updateDownloadState.tag === info.latestTag) {
     return _updateDownloadPromise;
   }
 
   _updateDownloadPromise = (async () => {
     try {
-      // 1. Prefer zero-UAC, changed-files-only hot-delta patch (~350 KB instead of 110 MB!)
+      // 1. ALWAYS prefer zero-UAC, changed-files-only hot-delta patch (~475 KB instead of 145 MB!)
+      //    even if an older cached Setup.exe exists in UPDATES_DIR.
       if (Array.isArray(info.rawAssets) && info.rawAssets.length > 0) {
         try {
           const hotRes = await tryRunHotDeltaUpdate({
@@ -835,6 +826,17 @@ function startBackgroundPcUpdateDownload(info) {
         } catch (hotErr) {
           console.warn('[LyricStage] Hot-delta fallback to full installer:', hotErr?.message || hotErr);
         }
+      }
+
+      const existingReady = readReadyUpdate(UPDATES_DIR, APP_VERSION);
+      if (existingReady && compareSemver(existingReady.tag, info.latestTag) >= 0) {
+        publishPcUpdateState(existingReady);
+        try {
+          globalThis.__lyricstageOnUpdateReady?.(existingReady);
+        } catch {
+          // ignore
+        }
+        return existingReady;
       }
 
       if (!info?.downloadUrl || !info?.assetName) return null;
@@ -1069,6 +1071,36 @@ app.post('/api/update/install', requireLocalOnly, async (req, res) => {
         });
       }, 250);
       return;
+    }
+
+    // 1. Always check for zero-UAC hot-delta patch FIRST before falling back to any cached Setup.exe
+    const { status: hotCheckStatus, release: hotRel } = await fetchLatestGitHubRelease().catch(() => ({ status: 0, release: null }));
+    if (hotCheckStatus === 200 && hotRel) {
+      const latestTag = String(hotRel.tag_name || `v${APP_VERSION}`);
+      if (force || compareSemver(latestTag, APP_VERSION) > 0) {
+        const hotAssets = Array.isArray(hotRel.assets) ? hotRel.assets : [];
+        const hotSum = hotAssets.find((a) => /^SHA256SUMS\.txt$/i.test(a?.name || ''));
+        try {
+          const hotRes = await tryRunHotDeltaUpdate({
+            tag: latestTag,
+            assets: hotAssets,
+            checksumUrl: hotSum?.browser_download_url || '',
+            releaseUrl: hotRel.html_url || `https://github.com/${GITHUB_REPO}/releases`,
+          });
+          if (hotRes.handled) {
+            return res.json({
+              ok: true,
+              restarting: true,
+              hotDelta: true,
+              latestTag,
+              verifiedSha256: true,
+              message: hotRes.meta?.label || `Updated to ${latestTag} automatically!`,
+            });
+          }
+        } catch (hotErr) {
+          console.warn('[LyricStage] Hot-delta install fallback:', hotErr?.message || hotErr);
+        }
+      }
     }
 
     const cachedReady = !force ? readReadyUpdate(UPDATES_DIR, APP_VERSION) : null;
@@ -5550,8 +5582,9 @@ export function startServer(port = DEFAULT_PORT, options = {}) {
         }
       }, 2500);
     }
-    setTimeout(runSilentAutoUpdateCheck, 8000);
-    const autoCheckTimer = setInterval(runSilentAutoUpdateCheck, 20 * 60 * 1000);
+    const initCheckTimer = setTimeout(runSilentAutoUpdateCheck, 3000);
+    if (initCheckTimer.unref) initCheckTimer.unref();
+    const autoCheckTimer = setInterval(runSilentAutoUpdateCheck, 5 * 60 * 1000);
     if (autoCheckTimer.unref) autoCheckTimer.unref();
   }
 
@@ -5588,10 +5621,19 @@ export function startServer(port = DEFAULT_PORT, options = {}) {
       // ignore
     }
     if (!embedded) {
+      try {
+        srv.closeAllConnections?.();
+      } catch {}
       srv.close(() => process.exit(0));
       setTimeout(() => process.exit(0), 1000).unref();
     } else {
-      srv.close();
+      try {
+        srv.closeAllConnections?.();
+      } catch {}
+      await new Promise((resolve) => {
+        srv.close(() => resolve());
+        setTimeout(resolve, 600).unref();
+      });
     }
   };
 
