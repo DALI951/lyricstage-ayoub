@@ -31,6 +31,7 @@ Gemini API key. Everything else stays on your own devices.
 4) WHAT IT DOES
    - Import from Suno, YouTube or local files
    - Word-by-word karaoke timing, AI lyric cleanup / moods / translation (your key)
+   - Variable-tempo lyric tracking & classic 5-line sheet music staff notation view
    - Vocal remover, 5-band EQ, reverb, pitch shift, A/B loop practice
    - Lyric posters, MP3 export to Music\LyricStage, playlists, queue
 
